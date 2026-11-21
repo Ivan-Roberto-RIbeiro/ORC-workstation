@@ -1,0 +1,347 @@
+"""Bridge the ORC transport API to the Audio DK UART test mode (protocol OUT1 v1).
+
+The test-mode firmware (C:\\orc-test-mode, CONFIG_ORC_UART_LINK=y) sends the same
+ECO v4 sensor packets as BLE, with raw blocks, inside CRC32 frames on the DK's
+uart0, which reaches the PC as the J-Link VCOM0 COM port of the debug USB. It also
+pushes a DIAG frame every 250 ms with per-sensor/per-channel status.
+
+Only the dedicated QThread of ``_SerialWorker`` touches the serial port; futures,
+callbacks and the keepalive belong to the controller's asyncio loop. Opening the
+page or listing ports never opens a port. CONNECT confirms the protocol (HELLO)
+and forces the ECO profile before reporting success.
+"""
+
+import asyncio
+from collections.abc import Callable
+import secrets
+import struct
+from threading import Lock
+
+from PySide6.QtCore import QThread, Qt
+from PySide6.QtSerialPort import QSerialPortInfo
+
+from tiresias_workstation.adapters.orc_protocol import (
+    ORC_CONTROL_UUID, ORC_DIAG_KEY, ORC_FEATURES_UUID, ORC_SETTINGS_UUID, ORC_TELEMETRY_UUID,
+)
+from tiresias_workstation.adapters.orc_usb import _RETIRING, FrameDecoder, _SerialWorker, encode_frame
+from tiresias_workstation.domain.devices import DiscoveredDevice
+
+MAGIC = b"OUT1"
+HELLO = b"ORC-UART\x01"
+# Must match current-speed of uart0 in C:\orc-test-mode\app.overlay. The J-Link VCOM
+# forwards at this line coding, unlike the gateway's native CDC.
+BAUD = 115200
+CMD_HELLO = 0x01
+CMD_CONTROL_WRITE = 0x03
+CMD_CONTROL_READ = 0x04
+CMD_DISCONNECT = 0x05
+CMD_FEATURES_READ = 0x06
+CMD_SETTINGS_READ = 0x07
+CMD_SETTINGS_WRITE = 0x08
+CMD_DIAG_READ = 0x09
+CMD_PING = 0x0A
+EVT_TELEMETRY = 0x90
+EVT_DIAG = 0x92
+# Firmware watchdog stops the stream after 3 s without host frames.
+PING_INTERVAL_S = 1.0
+# Zephyr errno values returned as negative status by the DK.
+_EBUSY, _EINVAL, _ENOTSUP = 16, 22, 134
+
+
+def _status_error(command: int, status: int) -> Exception:
+    """Translate a negative Zephyr errno into an actionable, non-fatal exception."""
+    if status == -_ENOTSUP:
+        return NotImplementedError("Recurso não suportado por este firmware de teste UART.")
+    if status == -_EBUSY:
+        if command == CMD_SETTINGS_WRITE:
+            return ValueError("Pare o stream e aguarde a calibração antes de aplicar.")
+        return ValueError("DK ocupado: aguarde os 500 ms de calibração do gate (botão 4).")
+    if status == -_EINVAL:
+        return ValueError("Valor recusado pelo DK (EINVAL).")
+    return ValueError(f"DK recusou o comando 0x{command:02x}: erro {status}.")
+
+
+class OrcUartTransport:
+    """Implement the ORC transport contract over the Audio DK test-mode UART.
+
+    Attributes:
+        last_diag: Latest raw DIAG payload (72 bytes), empty until received.
+    """
+
+    def __init__(self) -> None:
+        """Keep serial resources unopened until an explicit connection request."""
+        self._ports = set()
+        self._thread = self._worker = None
+        self._callback = self._diag_callback = self._on_lost = None
+        self._ready = False
+        self._pending = {}
+        self._sequence = secrets.randbelow(65535)
+        self._decoder = FrameDecoder(MAGIC)
+        self._batch_lock = Lock()
+        self._batch = bytearray()
+        self._batch_scheduled = False
+        self._closing = False
+        self._close_lock = asyncio.Lock()
+        self._io_epoch = 0
+        self._ping_task = None
+        self._address = ""
+        self.last_diag = b""
+
+    async def scan(self, on_device: Callable, *, timeout: float) -> list[DiscoveredDevice]:
+        """List serial ports as unverified candidates; J-Link VCOMs are labelled.
+
+        Listing never opens a port. Only CONNECT (HELLO) confirms the test firmware.
+        """
+        ports = await asyncio.to_thread(QSerialPortInfo.availablePorts)
+        result = []
+        for port in ports:
+            name = port.description() or port.portName()
+            if "jlink" in (name + port.manufacturer()).lower().replace("-", ""):
+                name += " · J-Link VCOM (provável Audio DK)"
+            result.append(DiscoveredDevice(port.systemLocation(), name, 0))
+        self._ports = {d.address for d in result}
+        for device in result:
+            on_device(device)
+        return result
+
+    async def connect(self, address: str, on_disconnected: Callable, *, timeout: float) -> None:
+        """Open the chosen COM port, confirm HELLO and leave the DK stopped in ECO.
+
+        Args:
+            address: Serial system location from the latest enumeration.
+            on_disconnected: Called on asyncio if the port or keepalive fails.
+            timeout: Overall connection deadline in seconds.
+        """
+        if address not in self._ports:
+            raise ValueError("Liste as portas e escolha a COM do Audio DK primeiro.")
+        await self._close()
+        self._loop = asyncio.get_running_loop()
+        self._io_epoch += 1
+        epoch = self._io_epoch
+        self._on_lost, self._address = on_disconnected, address
+        self._decoder = FrameDecoder(MAGIC)
+        self._closing = False
+        self.last_diag = b""
+        self._opened = self._loop.create_future()
+        self._closed = self._loop.create_future()
+        self._thread = QThread()
+        self._worker = _SerialWorker()
+        self._worker.moveToThread(self._thread)
+        self._worker.event.connect(lambda kind, value: self._bridge_event(epoch, kind, value),
+                                   Qt.ConnectionType.DirectConnection)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.start()
+        self._worker.command.emit({"action": "open", "port": address, "baud": BAUD})
+        try:
+            async with asyncio.timeout(timeout):
+                await asyncio.wait_for(self._opened, 5)
+                hello = await self._exchange(CMD_HELLO, timeout=3)
+                if hello != HELLO:
+                    raise ValueError("Esta COM não respondeu como firmware ORC de teste UART v1.")
+                await self._exchange(CMD_CONTROL_WRITE, b"\x02")
+                await self._exchange(CMD_CONTROL_WRITE, b"\x03\x00")
+                self._validate_eco(await self._exchange(CMD_CONTROL_READ))
+                self._ready = True
+                self._ping_task = asyncio.create_task(self._keepalive(epoch))
+        except TimeoutError as error:
+            await self._close()
+            raise ConnectionError("O DK não respondeu nesta COM. Confira a VCOM0 do J-Link e o firmware "
+                                  "C:\\orc-test-mode gravado.") from error
+        except BaseException:
+            await self._close()
+            raise
+
+    @staticmethod
+    def _validate_eco(data: bytes) -> None:
+        """Require the ECO v4 layout that the workstation decodes in this mode."""
+        if (len(data) != 20 or data[0] != 1 or data[2:6] != bytes((0, 0, 4, 20))
+                or struct.unpack_from("<HH", data, 6) != (2000, 1500)
+                or data[10:14] != bytes((8, 12, 40, 30))
+                or struct.unpack_from("<HH", data, 14) != (50, 162)):
+            raise ValueError("O DK não confirmou o perfil ECO v4 pela UART.")
+
+    async def _keepalive(self, epoch: int) -> None:
+        """Ping once per second so the DK watchdog only fires when the PC goes away."""
+        try:
+            while epoch == self._io_epoch and self._ready:
+                await asyncio.sleep(PING_INTERVAL_S)
+                if epoch != self._io_epoch or not self._ready:
+                    return
+                await self._exchange(CMD_PING, timeout=3)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # _exchange already reported the loss through _event("error").
+            return
+
+    def _bridge_event(self, epoch: int, kind: str, value) -> None:
+        """Transfer serial events from Qt with one bounded pending data batch."""
+        if self._loop.is_closed() or epoch != self._io_epoch:
+            return
+        if kind == "data":
+            with self._batch_lock:
+                if epoch != self._io_epoch:
+                    return
+                if len(self._batch) + len(value) > 65536:
+                    self._batch.clear()
+                    self._loop.call_soon_threadsafe(self._event, "error", "Fila de recepção UART estourou.", epoch)
+                    return
+                self._batch.extend(value)
+                if not self._batch_scheduled:
+                    self._batch_scheduled = True
+                    self._loop.call_soon_threadsafe(self._drain, epoch)
+        else:
+            self._loop.call_soon_threadsafe(self._event, kind, value, epoch)
+
+    def _drain(self, epoch: int) -> None:
+        """Decode frames and deliver telemetry, DIAG and responses on the asyncio owner."""
+        if epoch != self._io_epoch:
+            return
+        with self._batch_lock:
+            data = bytes(self._batch)
+            self._batch.clear()
+            self._batch_scheduled = False
+        try:
+            corrupt_before = self._decoder.corrupt
+            frames = self._decoder.feed(data)
+            if self._decoder.corrupt != corrupt_before and self._callback and self._ready:
+                # Counted as Invalid by the capture, like the USB gateway path.
+                self._callback(b"")
+            for kind, request, payload in frames:
+                if kind == EVT_TELEMETRY:
+                    if self._callback is not None and self._ready:
+                        self._callback(payload)
+                elif kind == EVT_DIAG:
+                    self.last_diag = payload
+                    if self._diag_callback is not None and self._ready:
+                        self._diag_callback(payload)
+                elif request in self._pending:
+                    expected, future = self._pending[request]
+                    if kind != expected or future.done():
+                        continue
+                    if len(payload) < 2:
+                        future.set_exception(ValueError("Resposta UART inválida."))
+                        continue
+                    status = struct.unpack_from("<h", payload)[0]
+                    if status:
+                        future.set_exception(_status_error(expected & 0x7F, status))
+                    else:
+                        future.set_result(payload[2:])
+        except Exception as error:
+            self._event("error", str(error))
+
+    def _event(self, kind: str, value, epoch: int | None = None) -> None:
+        """Resolve lifecycle futures and invalidate the transport on port failure."""
+        if epoch is not None and epoch != self._io_epoch:
+            return
+        if kind == "opened" and not self._opened.done():
+            self._opened.set_result(None)
+        elif kind == "closed" and not self._closed.done():
+            self._closed.set_result(None)
+        elif kind == "error":
+            error = ConnectionError(str(value))
+            if not self._opened.done():
+                self._opened.set_exception(error)
+            for _, future in self._pending.values():
+                if not future.done():
+                    future.set_exception(error)
+            self._ready = False
+            callback, self._on_lost = self._on_lost, None
+            if callback:
+                callback(self._address)
+            if self._worker is not None and not self._closing:
+                self._closing = True
+                self._worker.command.emit({"action": "close"})
+
+    async def _exchange(self, kind: int, payload: bytes = b"", *, timeout: float = 3) -> bytes:
+        """Await a correlated response; a timeout means the DK link is lost."""
+        if self._worker is None:
+            raise ConnectionError("Porta UART fechada.")
+        self._sequence = self._sequence % 65535 + 1
+        request = self._sequence
+        future = self._loop.create_future()
+        self._pending[request] = (kind | 0x80, future)
+        self._worker.command.emit({"action": "write", "data": encode_frame(kind, request, payload, MAGIC)})
+        try:
+            return await asyncio.wait_for(future, timeout)
+        except TimeoutError as error:
+            self._event("error", "O DK parou de responder pela UART. Confira o cabo USB de debug e o firmware.")
+            raise ConnectionError(f"Resposta UART expirou ({self._address}, {BAUD} baud). Tente a outra VCOM do "
+                                  "J-Link ou rode scripts/orc_uart_probe.py.") from error
+        finally:
+            self._pending.pop(request, None)
+
+    async def write_characteristic(self, characteristic_uuid: str, value: bytes, *, response: bool) -> None:
+        """Map control/settings GATT writes to UART requests acknowledged by the DK."""
+        if not self._ready:
+            raise ConnectionError("Conecte a UART do DK antes de enviar comandos.")
+        if characteristic_uuid == ORC_SETTINGS_UUID:
+            if len(value) != 8:
+                raise ValueError("Configuração UART exige 8 bytes.")
+            await self._exchange(CMD_SETTINGS_WRITE, value, timeout=5)
+            return
+        if characteristic_uuid != ORC_CONTROL_UUID or not (
+                value in (b"\x01", b"\x02") or len(value) == 2 and value[0] == 3):
+            raise ValueError("Comando UART não suportado.")
+        await self._exchange(CMD_CONTROL_WRITE, value)
+
+    async def read_characteristic(self, characteristic_uuid: str) -> bytes:
+        """Read control, button state, settings or the latest DIAG through the DK."""
+        command = {ORC_CONTROL_UUID: CMD_CONTROL_READ, ORC_FEATURES_UUID: CMD_FEATURES_READ,
+                   ORC_SETTINGS_UUID: CMD_SETTINGS_READ, ORC_DIAG_KEY: CMD_DIAG_READ}.get(characteristic_uuid)
+        if command is None:
+            raise ValueError("Leitura UART não suportada.")
+        return await self._exchange(command)
+
+    async def start_notifications(self, characteristic_uuid: str, callback: Callable) -> None:
+        """Install the telemetry or DIAG callback; the DK pushes both unsolicited."""
+        if characteristic_uuid == ORC_DIAG_KEY:
+            self._diag_callback = callback
+        elif characteristic_uuid == ORC_TELEMETRY_UUID:
+            self._callback = callback
+        else:
+            raise ValueError("Notificação UART não suportada.")
+
+    async def stop_notifications(self, characteristic_uuid: str) -> None:
+        """Stop local delivery; STOP/disconnect controls the DK stream."""
+        if characteristic_uuid == ORC_DIAG_KEY:
+            self._diag_callback = None
+        else:
+            self._callback = None
+
+    async def disconnect(self) -> None:
+        """Ask the DK to stop and restore ECO, then release the port even on failure."""
+        self._callback = self._diag_callback = self._on_lost = None
+        try:
+            if self._ready:
+                await self._exchange(CMD_DISCONNECT, timeout=2)
+        except Exception:
+            pass
+        finally:
+            await self._close()
+
+    async def _close(self) -> None:
+        """Join the nonblocking serial owner outside Qt's GUI/asyncio threads."""
+        async with self._close_lock:
+            self._ready = False
+            task, self._ping_task = self._ping_task, None
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+            worker, thread = self._worker, self._thread
+            if worker is None:
+                return
+            if thread.isRunning():
+                if not self._closing:
+                    self._closing = True
+                    worker.command.emit({"action": "close"})
+                if not await asyncio.to_thread(thread.wait, 2000):
+                    _RETIRING.add((thread, worker))
+                    thread.finished.connect(lambda: _RETIRING.discard((thread, worker)),
+                                            Qt.ConnectionType.DirectConnection)
+                    raise ConnectionError("O driver serial ainda está fechando. Aguarde para reconectar.")
+            self._worker = self._thread = None
+            self._io_epoch += 1
+            self._callback = self._diag_callback = self._on_lost = None
+            with self._batch_lock:
+                self._batch.clear()
+                self._batch_scheduled = False
