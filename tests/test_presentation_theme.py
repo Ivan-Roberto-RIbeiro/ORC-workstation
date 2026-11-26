@@ -7,6 +7,7 @@ no Bleak transport or physical Bluetooth adapter is constructed.
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -31,6 +32,13 @@ from tiresias_workstation.application.default_prescriptions import (
 from tiresias_workstation.domain.fittings import Audiogram
 from tiresias_workstation.presentation.main_window import MainWindow
 from tiresias_workstation.presentation.theme import apply_light_theme, light_palette
+
+# Qt's offscreen backend finds no fonts on Windows and measures placeholder
+# boxes. This must be set before the first QApplication is constructed.
+if sys.platform == "win32":
+    os.environ.setdefault(
+        "QT_QPA_FONTDIR", os.path.join(os.environ["WINDIR"], "Fonts")
+    )
 
 
 class PresentationThemeTests(unittest.TestCase):
@@ -64,6 +72,8 @@ class PresentationThemeTests(unittest.TestCase):
         )
         self.controller = FakeController()
         self.window = MainWindow(self.controller, catalog, self.workbench)
+        # Stay on the injected fake; the default ORC receiver owns real Bleak.
+        self.assertTrue(self.window._connections.set_mode("tiresias"))
         self.window.show()
         self.app.processEvents()
 

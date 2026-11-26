@@ -14,6 +14,7 @@ with the Tiresias DK over Bluetooth Low Energy (BLE).
 - [Audiogram fitting and local prescriptions](audiogram-fitting.md)
 - [BLE protocol definition](ble-protocol.md)
 - [Roadmap](roadmap.md)
+- [AI intervention log](ai-log.md)
 
 These documents describe the intended product. Implementation details should
 be updated as the board protocol and DSP workflow become concrete.

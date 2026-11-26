@@ -56,7 +56,13 @@ Tables scroll at compact sizes instead of pushing actions outside the window.
 ## Offline visual regression checks
 
 Tests use fake controller signals and temporary prescription storage. They
-never construct a Bleak transport or communicate with a physical board.
+never construct a Bleak transport or communicate with a physical board. The
+main window starts in the ORC Bluetooth mode, which owns a real transport, so
+tests that use a fake DSP controller select the `tiresias` mode first.
+
+On Windows the offscreen backend finds no fonts by itself.
+`test_presentation_theme.py` points `QT_QPA_FONTDIR` at the system font folder
+when the variable is unset, so text measurements use real glyphs.
 
 ```sh
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v

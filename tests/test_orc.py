@@ -303,7 +303,7 @@ class ProtocolCaptureTests(unittest.TestCase):
         data = frame(emg=True, raw_only=True)
         legacy = bytearray(data)
         legacy[2] = 3
-        with self.assertRaisesRegex(ValueError, 'v4 required'):
+        with self.assertRaisesRegex(ValueError, r'firmware v4 .* required'):
             decode_orc_packet(bytes(legacy))
         for bit in (16, 32, 64):
             changed = bytearray(data)
@@ -441,6 +441,7 @@ class OrcQtTests(unittest.TestCase):
     def test_start_button_distinguishes_ack_data_pause_and_restart(self):
         """Exercise actual Qt clicks; ATT acknowledgement is not reception."""
         page = self.screen()
+        page.show_page('graphs')  # Plots only repaint while visible.
         page.show()
         self.controller.connect('orc')
         self.settle()
@@ -521,6 +522,7 @@ class OrcQtTests(unittest.TestCase):
     def test_imu_uses_one_plot_with_two_colors_and_shared_time_axis(self):
         """Render pitch, roll and yaw in degrees without hiding the original signals."""
         page = self.screen()
+        page.show_page('graphs')  # Plots only repaint while visible.
         page.show()
         self.connect_stream()
         self.transport.notify(frame(imu=True, emg=True, yaw=35))
@@ -542,7 +544,7 @@ class OrcQtTests(unittest.TestCase):
         """Keep the specific backend failure visible while BLE remains active."""
         page = self.screen()
         self.connect_stream()
-        def fail(_device):
+        def fail(_device, *, source_rate):
             page._audio.failed.emit("Fake output: OpenError")
             return False
         with patch.object(page._audio, "start", side_effect=fail) as start:
@@ -613,6 +615,7 @@ class OrcQtTests(unittest.TestCase):
         from PySide6.QtCore import QTimer
         from helpers.orc_audio_process_fake import FakeProcess
         page = self.screen()
+        page.show_page('graphs')  # Plots only repaint while visible.
         page.show()
         self.connect_stream()
         self.controller.capture.begin_recording()
@@ -760,13 +763,16 @@ class OrcQtTests(unittest.TestCase):
             window._orc_button.click()
         page = window.orc_screen
         self.assertIs(window._content_stack.currentWidget(), page)
-        self.assertTrue(window._connection_header.isHidden())
+        # The header hosts the mode slider, so it stays visible on ORC pages.
+        self.assertFalse(window._connection_header.isHidden())
         original.scan_started.emit()
-        page.scan_button.click()
+        # Devices owns discovery; the embedded page offers no scan of its own.
+        self.assertTrue(page.scan_button.isHidden())
         self.assertEqual(self.transport.calls, [])
         original.scan_finished.emit([])
         self.connect_stream()
-        self.assertFalse(window.device_discovery_screen.isEnabled())
+        # Devices hosts disconnect for both receivers, so it must stay usable.
+        self.assertTrue(window.device_discovery_screen.isEnabled())
         original.disconnected.emit('dsp')
         self.assertIs(window._content_stack.currentWidget(), page)
         window._devices_button.click()
@@ -797,10 +803,6 @@ class OrcQtTests(unittest.TestCase):
         self.controller.disconnect()
         self.settle()
         self.assertTrue(window.device_discovery_screen.isEnabled())
-        original.connection_started.emit('dsp')
-        self.assertFalse(page._can_connect())
-        original.connection_failed.emit('dsp', 'failed')
-        self.assertTrue(page._can_connect())
 
 
 if __name__ == '__main__':

@@ -100,7 +100,7 @@ class DeviceDiscoveryScreen(QWidget):
         toolbar.addWidget(self._scan_button)
 
         self._auto_uart_button = QPushButton("Auto-conectar DK (UART)")
-        self._auto_uart_button.setObjectName("connectButton")
+        self._auto_uart_button.setObjectName("autoUartButton")
         self._auto_uart_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._auto_uart_button.setToolTip(
             "Testa automaticamente as portas COM (priorizando J-Link VCOM) e conecta na primeira que responder HELLO v2."

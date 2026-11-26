@@ -212,7 +212,7 @@ class FakeBackend(QObject):
         self.calls = []
         self.gain = 1
 
-    def start(self, device):
+    def start(self, device, *, source_rate):
         """Confirm a synthetic output immediately."""
         self.opened.emit("Fake output")
         return True

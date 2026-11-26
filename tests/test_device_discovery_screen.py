@@ -157,6 +157,9 @@ class DeviceDiscoveryScreenTest(unittest.TestCase):
             Path(self.directory.name)
         )
         self.window = MainWindow(self.controller, catalog, workbench)
+        # The default ORC receiver owns a real Bleak transport; these tests must
+        # stay on the injected fake controller.
+        self.assertTrue(self.window._connections.set_mode("tiresias"))
         self.screen = self.window.device_discovery_screen
 
     def tearDown(self):
@@ -181,6 +184,7 @@ class DeviceDiscoveryScreenTest(unittest.TestCase):
             self.controller.connect_attempts, [self.controller.device.address]
         )
         self.assertTrue(connect_button.isHidden())
+        self.assertIsNone(self.window.orc_screen)
 
     def test_connected_session_displays_dis_and_persists_selected_parameter(self):
         """Navigate from a ready session to ID-based flash parameter control."""

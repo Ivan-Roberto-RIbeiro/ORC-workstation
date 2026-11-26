@@ -214,21 +214,25 @@ QPushButton {
 QPushButton:hover { background: #f5f5f6; border-color: #c8c8cc; }
 QPushButton:pressed { background: #ebebed; }
 QPushButton:focus { border-color: #80b2ed; }
-#scanButton, #connectButton, #loadPrescriptionButton,
+#scanButton, #connectButton, #autoUartButton, #loadPrescriptionButton,
 #generatePrescriptionButton, #saveGeneratedPrescriptionButton,
 #writeParameterButton {
     background: #272729; color: #ffffff; border-color: #272729;
 }
-#scanButton:hover, #connectButton:hover, #loadPrescriptionButton:hover,
-#generatePrescriptionButton:hover, #saveGeneratedPrescriptionButton:hover,
+#scanButton:hover, #connectButton:hover, #autoUartButton:hover,
+#loadPrescriptionButton:hover, #generatePrescriptionButton:hover,
+#saveGeneratedPrescriptionButton:hover,
 #writeParameterButton:hover { background: #424244; border-color: #424244; }
-#scanButton:pressed, #connectButton:pressed, #loadPrescriptionButton:pressed,
-#generatePrescriptionButton:pressed, #saveGeneratedPrescriptionButton:pressed,
+#scanButton:pressed, #connectButton:pressed, #autoUartButton:pressed,
+#loadPrescriptionButton:pressed, #generatePrescriptionButton:pressed,
+#saveGeneratedPrescriptionButton:pressed,
 #writeParameterButton:pressed { background: #161618; }
-#scanButton:focus, #connectButton:focus, #loadPrescriptionButton:focus,
-#generatePrescriptionButton:focus, #saveGeneratedPrescriptionButton:focus,
+#scanButton:focus, #connectButton:focus, #autoUartButton:focus,
+#loadPrescriptionButton:focus, #generatePrescriptionButton:focus,
+#saveGeneratedPrescriptionButton:focus,
 #writeParameterButton:focus { border-color: #80b2ed; }
 QPushButton:disabled, #scanButton:disabled, #connectButton:disabled,
+#autoUartButton:disabled,
 #loadPrescriptionButton:disabled, #generatePrescriptionButton:disabled,
 #saveGeneratedPrescriptionButton:disabled, #writeParameterButton:disabled {
     background: #f3f3f4; color: #929298; border-color: #e7e7e9;

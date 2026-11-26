@@ -204,7 +204,8 @@ class MainWindow(QMainWindow):
         self._orc_analysis_button.clicked.connect(self._show_orc_analysis)
         sidebar_layout.addWidget(self._orc_analysis_button)
 
-        # Legacy hidden buttons kept off-sidebar for test compatibility
+        # Hidden destinations stay parented by the sidebar so they remain
+        # reachable by object name.
         self._orc_button = self._navigation_row("Configuração")
         self._orc_button.setObjectName("orcNavigationButton")
         self._orc_button.clicked.connect(self._show_orc)
@@ -226,6 +227,14 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _checked=False, selected=kind: self._show_object(selected))
             button.hide()
             self._object_buttons[kind] = button
+
+        for button in (
+            self._orc_button,
+            self._board_button,
+            self._parameters_button,
+            *self._object_buttons.values(),
+        ):
+            sidebar_layout.addWidget(button)
 
         sidebar_layout.addStretch()
 
