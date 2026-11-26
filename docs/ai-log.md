@@ -1,5 +1,15 @@
 # Registro de intervenções de IA
 
+## 2026-11-26: prompt de contexto
+
+**Objetivo.** A pedido do usuário, criar `context_prompt.md` (raiz) e o skill
+`.claude/skills/atualizar-contexto/SKILL.md`, que o reescreve. O nome pedido,
+`atualizar.contexto`, virou `atualizar-contexto` porque nomes de skill aceitam
+letras, números e hífens.
+
+Sem mudança em código, parâmetros ou dependências; sem impacto em firmware ou
+gateway. Nenhum teste executado. O skill não foi testado com subagentes.
+
 ## 2026-11-26: correção das falhas de teste
 
 **Objetivo.** Corrigir as 15 falhas diagnosticadas abaixo, a pedido do usuário.
