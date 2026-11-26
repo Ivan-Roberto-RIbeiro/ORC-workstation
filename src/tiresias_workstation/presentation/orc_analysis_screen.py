@@ -1,11 +1,12 @@
 """Present the ORC Analysis dashboard: review and label, train, and export.
 
-This module belongs to the presentation layer. The dashboard has three tabs:
-``Revisar e Rotular`` (synchronized video on the left, the three-track timeline,
-metric cards and the event table on the right), ``Machine Learning`` (PCA
-scatter, classifier choice and leave-one-out accuracy) and ``Exportar``
-(``.csv``, ``.mat`` and the embedded C ``.h``). It only drives the application
-layer in :mod:`orc_ml_analyzer`; the webcam is never opened here.
+This module belongs to the presentation layer. The dashboard has four tabs:
+``Revisar`` (microphone playback, label controls, the scrollable three-track
+timeline with a collapsible video panel beside it and a row of metric cards), ``Eventos`` (the table of labeled
+windows), ``Machine Learning`` (PCA scatter, classifier choice and leave-one-out
+accuracy) and ``Exportar`` (``.csv``, ``.mat`` and the embedded C ``.h``). It
+only drives the application layer in :mod:`orc_ml_analyzer`; the webcam is never
+opened here.
 """
 
 from __future__ import annotations
@@ -14,17 +15,19 @@ from collections.abc import Callable
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, Slot
+from PySide6.QtCore import QSettings, QSignalBlocker, Qt, Slot
 from PySide6.QtWidgets import (
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMessageBox,
     QPushButton,
+    QScrollBar,
+    QSizePolicy,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -62,6 +65,7 @@ from tiresias_workstation.presentation.orc_analysis_widgets import (
     TimelineWidget,
     next_palette_color,
 )
+from tiresias_workstation.presentation.orc_playback import OrcPlayback, playback_pcm8
 from tiresias_workstation.presentation.orc_webcam import OrcWebcamPlayer
 
 CLASSIFIERS: tuple[tuple[str, str], ...] = (
@@ -91,20 +95,29 @@ TABLE_COLUMNS: tuple[tuple[str, str, str], ...] = (
 
 SETTINGS_CLASSES_KEY = "orcAnalysis/classes"
 
+VIDEO_BUTTON_TEXT = "🎬 Vídeo"
+PLAY_BUTTON_TEXT = "▶ Play"
+PAUSE_BUTTON_TEXT = "⏸ Pausar"
+# Initial widths in pixels of the timeline and the video panel when it is opened.
+REVIEW_SPLIT_SIZES = (700, 340)
+# Minimum video panel width in pixels that keeps the scrub slider usable.
+VIDEO_PANEL_MIN_WIDTH = 340
+
 
 def _card(title: str) -> tuple[QFrame, QLabel]:
     """Build a small metric card and return it with its value label."""
     frame = QFrame()
     frame.setObjectName("deviceCard")
     layout = QVBoxLayout(frame)
-    layout.setContentsMargins(10, 8, 10, 8)
-    layout.setSpacing(2)
+    layout.setContentsMargins(10, 6, 10, 6)
+    layout.setSpacing(1)
     heading = QLabel(title)
     heading.setObjectName("selectedPrescriptionTitle")
     value = QLabel("—")
     value.setWordWrap(True)
     layout.addWidget(heading)
     layout.addWidget(value)
+    layout.addStretch()
     return frame, value
 
 
@@ -141,41 +154,45 @@ class OrcAnalysisScreen(QWidget):
         self._report: OrcMLReport | None = None
         self._ml_message = "Abra uma gravação e rotule janelas."
         self._syncing = False
+        self.playback = OrcPlayback(self)
         self._build_ui()
+        self.playback.position_changed.connect(self.timeline.set_cursor)
+        self.playback.playing_changed.connect(self._on_playing_changed)
+        self.playback.message.connect(self.notice.setText)
         self._refresh_classes_ui()
         self._recompute()
 
     # ------------------------------------------------------------------ UI
 
     def _build_ui(self) -> None:
-        """Assemble the header, the source toolbar and the three tabs."""
+        """Assemble the title row with the source actions, the four tabs and the notice."""
         self.setObjectName("orcAnalysisScreen")
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(28, 18, 28, 16)
-        outer.setSpacing(10)
-
-        title = QLabel("ANÁLISE · Dashboard")
-        title.setObjectName("pageTitle")
-        subtitle = QLabel("Revise a gravação com o vídeo, rotule eventos, treine o classificador e exporte.")
-        subtitle.setObjectName("pageSubtitle")
-        outer.addWidget(title)
-        outer.addWidget(subtitle)
+        outer.setContentsMargins(20, 12, 20, 10)
+        outer.setSpacing(6)
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
+        title = QLabel("ANÁLISE · Dashboard")
+        title.setObjectName("pageTitle")
         self.open_mat_button = QPushButton("📂 Abrir .MAT…")
         self.open_mat_button.setObjectName("scanButton")
         self.pull_live_button = QPushButton("⚡ Puxar sessão atual")
-        bar.addWidget(self.open_mat_button)
-        bar.addWidget(self.pull_live_button)
         self.dataset_info_label = QLabel("Nenhuma gravação carregada.")
         self.dataset_info_label.setObjectName("pageSubtitle")
+        self.dataset_info_label.setWordWrap(True)
+        # A long file name must never widen the window.
+        self.dataset_info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        bar.addWidget(title)
+        bar.addWidget(self.open_mat_button)
+        bar.addWidget(self.pull_live_button)
         bar.addWidget(self.dataset_info_label, 1)
         outer.addLayout(bar)
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("libraryInspection")
-        self.tabs.addTab(self._build_review_tab(), "Revisar e Rotular")
+        self.tabs.addTab(self._build_review_tab(), "Revisar")
+        self.tabs.addTab(self._build_events_tab(), "Eventos")
         self.tabs.addTab(self._build_ml_tab(), "Machine Learning")
         self.tabs.addTab(self._build_export_tab(), "Exportar")
         outer.addWidget(self.tabs, 1)
@@ -189,107 +206,133 @@ class OrcAnalysisScreen(QWidget):
         self.pull_live_button.clicked.connect(self.load_from_live_session)
 
     def _build_review_tab(self) -> QWidget:
-        """Build video + cards + label controls (left) and timeline + table (right)."""
-        split = QSplitter(Qt.Orientation.Horizontal)
+        """Build the selection and label bars, timeline with video panel, and metric cards."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
 
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 8, 0)
-        left_layout.setSpacing(8)
-        self.video_player = OrcWebcamPlayer()
-        left_layout.addWidget(self.video_player, 1)
-
-        grid = QGridLayout()
-        grid.setSpacing(8)
-        self._metric_values: list[QLabel] = []
-        for idx, (card_title, _fields) in enumerate(METRIC_CARDS):
-            frame, value = _card(card_title)
-            self._metric_values.append(value)
-            grid.addWidget(frame, idx // 2, idx % 2)
-        left_layout.addLayout(grid)
-        self.metrics_caption = QLabel("Janela: gravação completa")
-        self.metrics_caption.setObjectName("pageSubtitle")
-        left_layout.addWidget(self.metrics_caption)
-
-        left_layout.addWidget(self._build_label_controls())
-        split.addWidget(left)
-
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(8, 0, 0, 0)
-        right_layout.setSpacing(8)
-
-        tl_bar = QHBoxLayout()
+        selection_bar = QHBoxLayout()
+        selection_bar.setSpacing(8)
         self.selection_label = QLabel("Arraste na linha do tempo para selecionar um trecho.")
         self.selection_label.setObjectName("pageSubtitle")
-        tl_bar.addWidget(self.selection_label, 1)
-        hint = QLabel("Roda: zoom · botão direito: mover · arraste a borda do rótulo ativo: ajustar · Del: remover")
-        hint.setObjectName("pageSubtitle")
-        tl_bar.addWidget(hint)
+        self.selection_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.metrics_caption = QLabel("Janela: gravação completa")
+        self.metrics_caption.setObjectName("pageSubtitle")
+        self.play_button = QPushButton(PLAY_BUTTON_TEXT)
+        self.play_button.setObjectName("scanButton")
+        self.play_button.setToolTip(
+            "Ouvir o microfone: toca o trecho selecionado ou a gravação a partir do cursor")
+        self.gain_spin = QDoubleSpinBox()
+        self.gain_spin.setRange(1.0, 16.0)
+        self.gain_spin.setDecimals(0)
+        self.gain_spin.setPrefix("Vol. ")
+        self.gain_spin.setSuffix("×")
+        self.gain_spin.setToolTip("Volume da reprodução; não altera a gravação")
         self.reset_zoom_button = QPushButton("Ver tudo")
-        tl_bar.addWidget(self.reset_zoom_button)
-        right_layout.addLayout(tl_bar)
+        self.video_toggle_button = QPushButton(VIDEO_BUTTON_TEXT)
+        self.video_toggle_button.setCheckable(True)
+        self.video_toggle_button.setToolTip("Abrir ou fechar o painel de vídeo (● indica vídeo carregado)")
+        selection_bar.addWidget(self.play_button)
+        selection_bar.addWidget(self.gain_spin)
+        selection_bar.addWidget(self.selection_label, 1)
+        selection_bar.addWidget(self.metrics_caption)
+        selection_bar.addWidget(self.reset_zoom_button)
+        selection_bar.addWidget(self.video_toggle_button)
+        layout.addLayout(selection_bar)
+        layout.addLayout(self._build_label_controls())
 
         self.timeline = TimelineWidget()
-        right_layout.addWidget(self.timeline, 3)
+        self.timeline.setToolTip(
+            "Roda: zoom · botão direito: mover · arraste a borda do rótulo ativo: ajustar · Del: remover")
+        self.timeline_scrollbar = QScrollBar(Qt.Orientation.Horizontal)
+        self.timeline_scrollbar.setToolTip("Arraste para percorrer a gravação (disponível com zoom)")
+        self.timeline_scrollbar.setEnabled(False)
+        timeline_column = QWidget()
+        column = QVBoxLayout(timeline_column)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(2)
+        column.addWidget(self.timeline, 1)
+        column.addWidget(self.timeline_scrollbar)
+        self.video_player = OrcWebcamPlayer()
+        self.video_player.setMinimumWidth(VIDEO_PANEL_MIN_WIDTH)
+        self.review_split = QSplitter(Qt.Orientation.Horizontal)
+        self.review_split.setChildrenCollapsible(False)
+        self.review_split.addWidget(timeline_column)
+        self.review_split.addWidget(self.video_player)
+        self.review_split.setStretchFactor(0, 5)
+        self.review_split.setStretchFactor(1, 2)
+        self.review_split.setSizes(list(REVIEW_SPLIT_SIZES))
+        self.video_player.hide()
+        layout.addWidget(self.review_split, 1)
 
-        self.feature_table = QTableWidget(0, 4 + len(TABLE_COLUMNS) + 1)
-        self.feature_table.setMinimumHeight(170)
-        self.feature_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.feature_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.feature_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.feature_table.setHorizontalHeaderLabels(
-            ["#", "Classe", "Início (s)", "Fim (s)", *[c[0] for c in TABLE_COLUMNS], "Predição (LOO)"])
-        header = self.feature_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(True)
-        right_layout.addWidget(self.feature_table, 2)
-        split.addWidget(right)
-
-        split.setStretchFactor(0, 2)
-        split.setStretchFactor(1, 5)
-        split.setSizes([380, 900])
+        cards = QHBoxLayout()
+        cards.setSpacing(8)
+        self._metric_values: list[QLabel] = []
+        for card_title, fields in METRIC_CARDS:
+            frame, value = _card(card_title)
+            self._metric_values.append(value)
+            # Wider cards for the sensors that report more values.
+            cards.addWidget(frame, 2 if len(fields) > 2 else 1)
+        layout.addLayout(cards)
 
         self.timeline.selection_changed.connect(self._on_selection)
         self.timeline.segment_selected.connect(self._on_segment_selected)
         self.timeline.segment_resized.connect(self._on_segment_resized)
         self.timeline.delete_requested.connect(self._remove_label)
         self.timeline.time_picked.connect(self._on_time_picked)
+        self.timeline.view_changed.connect(self._on_view_changed)
+        self.timeline_scrollbar.valueChanged.connect(self._on_scrollbar_moved)
+        self.play_button.clicked.connect(self._toggle_playback)
+        self.gain_spin.valueChanged.connect(self.playback.set_gain)
         self.reset_zoom_button.clicked.connect(self.timeline.reset_zoom)
-        self.video_player.position_changed.connect(self.timeline.set_cursor)
+        self.video_toggle_button.toggled.connect(self._toggle_video_panel)
+        self.video_player.position_changed.connect(self._on_video_position)
+        self.video_player.video_changed.connect(self._on_video_changed)
+        return page
+
+    def _build_events_tab(self) -> QWidget:
+        """Build the table of labeled windows and their main features."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.feature_table = QTableWidget(0, 4 + len(TABLE_COLUMNS) + 1)
+        self.feature_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.feature_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.feature_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.feature_table.setHorizontalHeaderLabels(
+            ["#", "Classe", "Início (s)", "Fim (s)", *[c[0] for c in TABLE_COLUMNS], "Predição (LOO)"])
+        self.feature_table.setToolTip("Duplo clique: ver o trecho na aba Revisar")
+        header = self.feature_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        layout.addWidget(self.feature_table)
         self.feature_table.currentCellChanged.connect(self._on_table_row_changed)
-        return split
+        self.feature_table.cellDoubleClicked.connect(self._show_event_in_review)
+        return page
 
-    def _build_label_controls(self) -> QFrame:
-        """Build the class picker and the label action buttons."""
-        frame = QFrame()
-        frame.setObjectName("deviceCard")
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(6)
-        heading = QLabel("Rotular trecho selecionado")
-        heading.setObjectName("selectedPrescriptionTitle")
-        layout.addWidget(heading)
-
+    def _build_label_controls(self) -> QHBoxLayout:
+        """Build the one-line class picker and label action buttons."""
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.class_combo = QComboBox()
         self.edit_classes_button = QPushButton("Editar classes…")
+        self.add_label_button = QPushButton("➕ Rotular")
+        self.add_label_button.setToolTip("Rotular o trecho selecionado com a classe escolhida")
+        self.relabel_button = QPushButton("Trocar classe")
+        self.relabel_button.setToolTip("Trocar a classe do rótulo selecionado")
+        self.delete_label_button = QPushButton("🗑 Remover")
+        self.delete_label_button.setToolTip("Remover o rótulo selecionado")
         row.addWidget(self.class_combo, 1)
-        row.addWidget(self.edit_classes_button)
-        layout.addLayout(row)
-
-        self.add_label_button = QPushButton("➕ Rotular seleção")
-        self.relabel_button = QPushButton("Trocar classe do selecionado")
-        self.delete_label_button = QPushButton("🗑 Remover selecionado")
-        layout.addWidget(self.add_label_button)
-        layout.addWidget(self.relabel_button)
-        layout.addWidget(self.delete_label_button)
+        for button in (self.edit_classes_button, self.add_label_button,
+                       self.relabel_button, self.delete_label_button):
+            row.addWidget(button)
 
         self.edit_classes_button.clicked.connect(self._edit_classes)
         self.add_label_button.clicked.connect(self._add_label)
         self.relabel_button.clicked.connect(self._relabel_selected)
         self.delete_label_button.clicked.connect(lambda: self._remove_label(self.feature_table.currentRow()))
-        return frame
+        return row
 
     def _build_ml_tab(self) -> QWidget:
         """Build classifier choice, PCA scatter and the accuracy summary."""
@@ -410,6 +453,7 @@ class OrcAnalysisScreen(QWidget):
 
     def _apply_dataset(self, dataset: OrcAnalysisDataset, source: Path | None) -> None:
         """Bind a dataset, merge its saved labels and refresh every widget."""
+        self.playback.stop()
         self._dataset = dataset
         self._source_path = source
         if source is not None:
@@ -422,11 +466,13 @@ class OrcAnalysisScreen(QWidget):
         self._save_classes()
         self._refresh_classes_ui()
         self.timeline.set_dataset(dataset)
-        self.dataset_info_label.setText(
+        summary = (
             f"{dataset.name} · {dataset.profile} · {dataset.duration_s:.2f} s · "
             f"Mic {dataset.mic_rate_hz} Hz ({dataset.mic_bits} bit) · "
             f"sEMG {dataset.semg_rate_hz} Hz ({dataset.semg_bits} bit) · IMU {dataset.imu_rate_hz} Hz"
         )
+        self.dataset_info_label.setText(summary)
+        self.dataset_info_label.setToolTip(summary)
         self._recompute()
         self._show_metrics(None)
 
@@ -454,6 +500,7 @@ class OrcAnalysisScreen(QWidget):
         )
         has_data = ds is not None
         self.add_label_button.setEnabled(has_data)
+        self.play_button.setEnabled(has_data)
         self.relabel_button.setEnabled(has_rows)
         self.delete_label_button.setEnabled(has_rows)
         self.timeline.update()
@@ -520,14 +567,99 @@ class OrcAnalysisScreen(QWidget):
             values = extract_dataset_features(ds, [whole])[0].values
             caption = "gravação completa"
         for label, (_title, fields) in zip(self._metric_values, METRIC_CARDS):
-            label.setText("\n".join(f"{cap}: {fmt.format(values[FEATURE_INDEX[key]])}" for cap, key, fmt in fields))
+            label.setText(" · ".join(f"{cap}: {fmt.format(values[FEATURE_INDEX[key]])}" for cap, key, fmt in fields))
         self.metrics_caption.setText(f"Janela: {caption}")
 
+    # ------------------------------------------------------------ playback
+
+    @Slot()
+    def _toggle_playback(self) -> None:
+        """Pause, or play the selected range (else the recording) from the cursor."""
+        if self.playback.is_playing:
+            self.playback.stop()
+            return
+        ds = self._dataset
+        if ds is None or len(ds.t_s) == 0:
+            return
+        first, last = self.timeline.bounds()
+        selection = self.timeline.current_selection()
+        if selection is not None and selection[1] - selection[0] >= MIN_SEGMENT_S:
+            first, last = selection
+        cursor = self.timeline.cursor_s()
+        # A cursor outside the range, or already at its end, restarts the range.
+        start = cursor if cursor is not None and first <= cursor < last - 0.01 else first
+        samples, rate = playback_pcm8(ds.mic, ds.mic_rate_hz, ds.mic_bits)
+        self.playback.play(samples, rate, start, last, origin_s=float(ds.t_s[0]))
+        if self.video_toggle_button.isChecked() and self.video_player.has_video():
+            self.video_player.play_from(start)
+
+    @Slot(bool)
+    def _on_playing_changed(self, playing: bool) -> None:
+        """Update the play button and halt the video together with the sound."""
+        self.play_button.setText(PAUSE_BUTTON_TEXT if playing else PLAY_BUTTON_TEXT)
+        if not playing:
+            self.video_player.pause()
+
+    @Slot(float)
+    def _on_video_position(self, t_s: float) -> None:
+        """Let the video move the cursor only while the microphone is not driving it."""
+        if not self.playback.is_playing:
+            self.timeline.set_cursor(t_s)
+
+    @Slot(float, float)
+    def _on_view_changed(self, start_s: float, end_s: float) -> None:
+        """Mirror the visible range in the scrollbar, whose unit is one millisecond."""
+        first, last = self.timeline.bounds()
+        span = end_s - start_s
+        hidden_ms = max(0, int(round((last - first - span) * 1000.0)))
+        page_ms = max(1, int(round(span * 1000.0)))
+        bar = self.timeline_scrollbar
+        with QSignalBlocker(bar):
+            bar.setRange(0, hidden_ms)
+            bar.setPageStep(page_ms)
+            bar.setSingleStep(max(1, page_ms // 10))
+            bar.setValue(int(round((start_s - first) * 1000.0)))
+        bar.setEnabled(hidden_ms > 0)
+
+    @Slot(int)
+    def _on_scrollbar_moved(self, value_ms: int) -> None:
+        """Scroll the timeline to the position chosen on the scrollbar."""
+        self.timeline.set_view_start(self.timeline.bounds()[0] + value_ms / 1000.0)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        """Stop the sound when the page is left or the window closes, not on minimize."""
+        if not event.spontaneous():
+            self.playback.stop()
+        super().hideEvent(event)
+
     # ------------------------------------------------------------- signals
+
+    @Slot(bool)
+    def _toggle_video_panel(self, opened: bool) -> None:
+        """Show or hide the video panel; a hidden panel must not keep playing."""
+        if not opened:
+            self.video_player.pause()
+        self.video_player.setVisible(opened)
+        if opened and self.playback.is_playing:
+            self.video_player.play_from(self.playback.position_s)
+
+    @Slot(bool)
+    def _on_video_changed(self, loaded: bool) -> None:
+        """Mark the video button while a video is loaded."""
+        self.video_toggle_button.setText(f"{VIDEO_BUTTON_TEXT} ●" if loaded else VIDEO_BUTTON_TEXT)
+
+    @Slot(int, int)
+    def _show_event_in_review(self, row: int, column: int) -> None:
+        """Open the review tab on the double-clicked event."""
+        self.tabs.setCurrentIndex(0)
+        # The row may already be current, in which case no change signal was emitted.
+        self._on_table_row_changed(row, column, -1, -1)
 
     @Slot(float, float)
     def _on_selection(self, start_s: float, end_s: float) -> None:
         """Update status, cards and video when the timeline selection changes."""
+        self.playback.stop()
+        self.timeline.set_cursor(start_s)
         self.selection_label.setText(
             f"Seleção: {start_s:.2f} s a {end_s:.2f} s ({(end_s - start_s) * 1000.0:.0f} ms)")
         ds = self._dataset
@@ -540,6 +672,7 @@ class OrcAnalysisScreen(QWidget):
     @Slot(float)
     def _on_time_picked(self, t_s: float) -> None:
         """Move the video and the cursor to a clicked instant."""
+        self.playback.stop()
         self.video_player.seek_to_time(t_s)
         self.timeline.set_cursor(t_s)
 
@@ -557,7 +690,9 @@ class OrcAnalysisScreen(QWidget):
         if self._syncing or not (0 <= row < len(self._rows)):
             return
         data = self._rows[row]
+        self.playback.stop()
         self.timeline.set_active_segment(row)
+        self.timeline.set_cursor(data.start_s)
         self.pca_widget.set_selected(row)
         self._show_metrics(data.values, f"#{data.index} {data.label} [{data.start_s:.2f}–{data.end_s:.2f} s]")
         self.selection_label.setText(
@@ -670,7 +805,7 @@ class OrcAnalysisScreen(QWidget):
             video_note = f" Vídeo '{companion.name}' sincronizado."
         else:
             self.video_player.clear_video()
-            video_note = " Sem .mp4 de mesmo nome (use 'Vincular .MP4…')."
+            video_note = " Sem .mp4 de mesmo nome (abra '🎬 Vídeo' e use 'Vincular .MP4…')."
         self.notice.setText(
             f"'{path.name}' carregado ({dataset.duration_s:.2f} s, {len(dataset.segments)} rótulos).{video_note}")
 

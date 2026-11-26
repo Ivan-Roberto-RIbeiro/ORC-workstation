@@ -643,19 +643,21 @@ class OrcWebcamPlayer(QFrame):
     Uses :class:`_VideoFrameCanvas` + lazy :class:`QMediaPlayer` / :class:`QVideoSink`
     so opening the Dashboard never initializes Windows Media Foundation or Direct3D
     until an ``.mp4`` file is actually loaded.
+
+    Signals:
+        time_scrubbed(float): Video time in seconds after the user drags the slider.
+        position_changed(float): Video time in seconds on every player position update,
+            including playback; the Dashboard uses it to move the timeline cursor.
+        video_changed(bool): Emitted after a video is loaded (``True``) or cleared
+            (``False``).
     """
 
     time_scrubbed = Signal(float)
     position_changed = Signal(float)
+    video_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        """Construct the lightweight video player card without initializing multimedia.
-
-        Signals:
-            time_scrubbed(float): Video time in seconds after the user drags the slider.
-            position_changed(float): Video time in seconds on every player position update,
-                including playback; the Dashboard uses it to move the timeline cursor.
-        """
+        """Construct the lightweight video player card without initializing multimedia."""
         super().__init__(parent)
         self.setObjectName("deviceCard")
         self._video_path: Path | None = None
@@ -672,7 +674,7 @@ class OrcWebcamPlayer(QFrame):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        title = QLabel("🎬 Vídeo Sincronizado (Webcam)")
+        title = QLabel("🎬 Vídeo")
         title.setObjectName("selectedPrescriptionTitle")
         hdr.addWidget(title)
         hdr.addStretch()
@@ -693,6 +695,7 @@ class OrcWebcamPlayer(QFrame):
         ctrl.addWidget(self.play_segment_btn)
         ctrl.addWidget(self.play_all_btn)
         ctrl.addWidget(self.pause_btn)
+        self._set_transport_enabled(False)
 
         self.position_slider = QSlider(Qt.Orientation.Horizontal)
         self.position_slider.setRange(0, 1000)
@@ -709,7 +712,7 @@ class OrcWebcamPlayer(QFrame):
         self.open_video_btn.clicked.connect(self._open_video_dialog)
         self.play_segment_btn.clicked.connect(self._play_selected_range)
         self.play_all_btn.clicked.connect(self._play_full)
-        self.pause_btn.clicked.connect(self._pause_video)
+        self.pause_btn.clicked.connect(self.pause)
         self.position_slider.sliderMoved.connect(self._on_slider_moved)
 
     def _ensure_player(self) -> bool:
@@ -746,7 +749,26 @@ class OrcWebcamPlayer(QFrame):
         self._player.pause()
         self._player.setPosition(0)
         self.status_label.setText(f"🎬 Vídeo carregado: {path.name} · Clique no gráfico para ir ao quadro exato.")
+        self._set_transport_enabled(True)
+        self.video_changed.emit(True)
         return True
+
+    def _set_transport_enabled(self, enabled: bool) -> None:
+        """Enable the video buttons only while there is a video to control."""
+        for button in (self.play_segment_btn, self.play_all_btn, self.pause_btn):
+            button.setEnabled(enabled)
+
+    def play_from(self, t_s: float) -> None:
+        """Play the loaded video from ``t_s`` seconds to the end; no-op without video."""
+        if self._video_path is None or self._player is None:
+            return
+        self._loop_range_ms = None
+        self._player.setPosition(max(0, int(round(t_s * 1000.0))))
+        self._player.play()
+
+    def has_video(self) -> bool:
+        """Return whether a video file is currently loaded."""
+        return self._video_path is not None
 
     def clear_video(self) -> None:
         """Unload any active video file without touching multimedia backends if unused."""
@@ -762,6 +784,8 @@ class OrcWebcamPlayer(QFrame):
         self.status_label.setText(
             "Sem vídeo .MP4 para esta sessão (use '📂 Vincular .MP4…' ou grave com a Webcam ligada em Gráficos)."
         )
+        self._set_transport_enabled(False)
+        self.video_changed.emit(False)
 
     def seek_to_range(self, start_s: float, end_s: float) -> None:
         """Seek the video to ``start_s`` and remember ``[start_s, end_s]`` for segment playback."""
@@ -784,7 +808,7 @@ class OrcWebcamPlayer(QFrame):
             self._player.setPosition(max(0, int(round(t_s * 1000.0))))
 
     @Slot()
-    def _pause_video(self) -> None:
+    def pause(self) -> None:
         """Pause playback if the player is active."""
         if self._player is not None:
             self._player.pause()

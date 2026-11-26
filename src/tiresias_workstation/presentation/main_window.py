@@ -638,7 +638,8 @@ class MainWindow(QMainWindow):
 
     def _select_navigation(self, selected: QPushButton) -> None:
         """Update the active sidebar style for one implemented page."""
-        self._connection_header.setVisible(True)
+        # The Dashboard reviews recordings offline and needs the height for its plots.
+        self._connection_header.setVisible(selected is not self._orc_analysis_button)
         for button in (
             self._devices_button,
             self._board_button,

@@ -1,7 +1,7 @@
 # Context prompt
 
-Copie o bloco abaixo e cole no início de uma conversa nova. Para atualizar,
-use `/atualizar-contexto`.
+Em uma conversa nova neste projeto, use `/contexto-ler`, ou copie o bloco
+abaixo e cole. Para atualizar, use `/atualizar-contexto`.
 
 ```text
 Você está trabalhando no projeto ORC Workstation, em C:\ORC-workstation.
@@ -26,7 +26,7 @@ REGRAS
 - Teste com MainWindow e scan falso deve selecionar o modo "tiresias"; o modo
   padrão "orc_ble" usa Bleak real.
 - Hooks do projeto bloqueiam edição de uv.lock e _backup_*.
-- Skills do projeto: /verificar e /atualizar-contexto.
+- Skills do projeto: /verificar, /contexto-ler e /atualizar-contexto.
 - Responda em português.
 
 ESTADO (2026-11-26)

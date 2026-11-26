@@ -1,5 +1,73 @@
 # Registro de intervenções de IA
 
+## 2026-11-26: play do microfone e barra de rolagem no Dashboard
+
+**Objetivo.** Pedido do usuário: botão de play com o som do microfone, cursor de
+tempo percorrendo os gráficos e arraste horizontal para ver a gravação toda.
+Os botões do painel de vídeo não faziam nada sem .mp4.
+
+**Código (presentation/).** Novo orc_playback.py (OrcPlayback, playback_pcm8),
+que reutiliza o OrcAudio. TimelineWidget ganhou view_changed, view, bounds,
+cursor_s, set_view_start e zoom. O Dashboard ganhou Play/Pausar, volume (1 a
+16 vezes, padrão 1) e barra de rolagem. OrcWebcamPlayer ganhou play_from e
+desativa os botões de transporte sem vídeo.
+
+**Parâmetros novos.** Tick do cursor 20 ms; áudio adiantado 100 ms; espera
+final 150 ms; blocos de no máximo 200 ms; PCM8 obtido dividindo por
+2^(bits - 8), com corte em -128 a 127.
+
+**Bibliotecas.** PySide6 6.11.1 e scipy (resample_poly), já presentes; nada
+instalado. Sem impacto em firmware ou gateway; sincronização com
+C:	iresias-workstation-main não feita.
+
+**Verificações.** compileall e git diff --check com código 0; unittest offscreen:
+191 testes OK, com áudio e relógio falsos. Prévia offscreen em 960 x 680.
+
+**Limitações e pendências.** Som não ouvido em saída real; sincronismo entre som,
+cursor e vídeo não medido (a latência da saída não é compensada). A barra só se
+move com zoom. Em 960 px o texto de seleção é cortado. Nada commitado.
+
+## 2026-11-26: novo layout do Dashboard ML
+
+**Objetivo.** A pedido do usuário, que não conseguia ver microfone, sEMG e IMU,
+redistribuir o Dashboard ML. Desenho e plano em `docs/superpowers/`.
+
+**Código (`presentation/`).**
+
+| Item | Antes | Depois |
+|---|---|---|
+| Cabeçalho da janela no Dashboard | visível | oculto (`main_window.py`) |
+| Abas | Revisar e Rotular, ML, Exportar | Revisar, Eventos, ML, Exportar |
+| Tabela de eventos | sob a linha do tempo | aba Eventos; duplo clique volta |
+| Vídeo | cartão sempre visível | painel fechado por padrão, botão `🎬 Vídeo` |
+| Largura mínima do painel de vídeo | sem valor fixo | 340 px, para o slider ser usável |
+| Margens da tela (esq./topo/dir./base) | 28/18/28/16 px | 20/12/20/10 px |
+| Botões de abrir/puxar e resumo | linha própria, com subtítulo | linha do título, sem subtítulo |
+| Botões de rótulo | empilhados | uma linha, textos curtos e tooltips |
+
+`OrcWebcamPlayer` ganhou o sinal `video_changed(bool)`, `has_video()` e
+`pause()` público. Teste novo: `tests/test_orc_analysis_screen.py` (8 testes);
+no Windows ele define `QT_QPA_FONTDIR`, pois o backend offscreen não tem fontes.
+
+**Dependências.** PySide6 6.11.1 instalada (faixa declarada `>=6.8,<7`); nenhuma
+mudança. Sem impacto em firmware ou gateway; sincronização com
+`C:\tiresias-workstation-main` não feita.
+
+**Verificações.** `compileall -q src tests` e `git diff --check` com código 0;
+`unittest discover -s tests` offscreen: 178 testes OK. Prévia offscreen em
+960 x 680 inspecionada com o vídeo fechado e aberto.
+
+**Limitações e pendências.** Em 960 px com o vídeo aberto, os títulos das faixas
+são cortados. Não testado com gravação, vídeo ou tela reais. Nada commitado.
+
+## 2026-11-26: skill contexto-ler
+
+A pedido do usuário, criado `.claude/skills/contexto-ler/SKILL.md`, que lê
+`context_prompt.md` e o compara com o git, sem editar nada. O
+`context_prompt.md` passou a citá-lo. Sem mudança em código, parâmetros ou
+dependências; sem impacto em firmware ou gateway. Nenhum teste executado; o
+skill não foi testado em uso nem com subagentes.
+
 ## 2026-11-26: prompt de contexto
 
 **Objetivo.** A pedido do usuário, criar `context_prompt.md` (raiz) e o skill

@@ -68,6 +68,8 @@ class TimelineWidget(QWidget):
         segment_resized(int, float, float): Index and new bounds after an edge drag is released.
         delete_requested(int): Index of the active label when Delete is pressed.
         time_picked(float): Time in seconds of a plain click, used to seek the video.
+        view_changed(float, float): Visible ``(start_s, end_s)`` whenever it changes,
+            possibly many times during a drag, wheel zoom or playback.
     """
 
     selection_changed = Signal(float, float)
@@ -75,6 +77,7 @@ class TimelineWidget(QWidget):
     segment_resized = Signal(int, float, float)
     delete_requested = Signal(int)
     time_picked = Signal(float)
+    view_changed = Signal(float, float)
 
     _LEFT, _RIGHT, _TOP, _BOTTOM = 66.0, 16.0, 28.0, 24.0
 
@@ -103,10 +106,13 @@ class TimelineWidget(QWidget):
         self._cursor_s = None
         if dataset is None or len(dataset.t_s) == 0:
             self._view = (0.0, 1.0)
+            self.view_changed.emit(*self._view)
             self.update()
             return
         t0 = float(dataset.t_s[0])
         self._view = (t0, t0 + max(dataset.duration_s, MIN_VIEW_SPAN_S))
+        # A new recording changes the scrollable extent even if the range is equal.
+        self.view_changed.emit(*self._view)
         imu = np.concatenate([dataset.pitch_deg, dataset.roll_deg, dataset.yaw_deg])
         self._ranges = (
             max(16.0, float(np.max(np.abs(dataset.mic))) * 1.1),
@@ -137,6 +143,45 @@ class TimelineWidget(QWidget):
             self._ensure_visible(t_s, t_s)
         self.update()
 
+    def view(self) -> tuple[float, float]:
+        """Return the visible ``(start_s, end_s)`` in seconds."""
+        return self._view
+
+    def bounds(self) -> tuple[float, float]:
+        """Return the full recording extent ``(start_s, end_s)`` in seconds."""
+        return self._bounds()
+
+    def cursor_s(self) -> float | None:
+        """Return the playback cursor time in seconds, or ``None``."""
+        return self._cursor_s
+
+    def set_view_start(self, start_s: float) -> None:
+        """Scroll to ``start_s`` seconds without changing the zoom."""
+        lo, hi = self._bounds()
+        span = self._view[1] - self._view[0]
+        new0 = max(lo, min(hi - span, start_s))
+        self._set_view(new0, new0 + span)
+        self.update()
+
+    def zoom(self, factor: float, pivot_s: float) -> None:
+        """Multiply the visible span by ``factor``, keeping ``pivot_s`` (seconds) in place."""
+        if self._dataset is None:
+            return
+        lo, hi = self._bounds()
+        v0, v1 = self._view
+        span = max(MIN_VIEW_SPAN_S, min(hi - lo, (v1 - v0) * factor))
+        ratio = (pivot_s - v0) / max(1e-9, v1 - v0)
+        new0 = max(lo, min(hi - span, pivot_s - ratio * span))
+        self._set_view(new0, new0 + span)
+        self.update()
+
+    def _set_view(self, start_s: float, end_s: float) -> None:
+        """Store the visible range and notify listeners when it changed."""
+        if (start_s, end_s) == self._view:
+            return
+        self._view = (start_s, end_s)
+        self.view_changed.emit(start_s, end_s)
+
     def current_selection(self) -> tuple[float, float] | None:
         """Return the selected ``(start_s, end_s)`` or ``None``."""
         return self._selection
@@ -157,7 +202,7 @@ class TimelineWidget(QWidget):
         ds = self._dataset
         if ds is not None and len(ds.t_s):
             t0 = float(ds.t_s[0])
-            self._view = (t0, t0 + max(ds.duration_s, MIN_VIEW_SPAN_S))
+            self._set_view(t0, t0 + max(ds.duration_s, MIN_VIEW_SPAN_S))
 
     def _bounds(self) -> tuple[float, float]:
         """Return the full recording extent in seconds."""
@@ -181,7 +226,7 @@ class TimelineWidget(QWidget):
         else:
             new0 = end_s - 0.9 * span
         new0 = max(lo, min(hi - span, new0))
-        self._view = (new0, new0 + span)
+        self._set_view(new0, new0 + span)
 
     def _plot_rect(self) -> QRectF:
         """Return the shared plot area of the three stacked tracks."""
@@ -229,15 +274,7 @@ class TimelineWidget(QWidget):
         steps = event.angleDelta().y() / 120.0
         if steps == 0:
             return
-        lo, hi = self._bounds()
-        v0, v1 = self._view
-        pivot = self._x_to_t(event.position().x())
-        factor = 0.8 ** steps
-        span = max(MIN_VIEW_SPAN_S, min(hi - lo, (v1 - v0) * factor))
-        ratio = (pivot - v0) / max(1e-9, v1 - v0)
-        new0 = max(lo, min(hi - span, pivot - ratio * span))
-        self._view = (new0, new0 + span)
-        self.update()
+        self.zoom(0.8 ** steps, self._x_to_t(event.position().x()))
         event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -273,7 +310,7 @@ class TimelineWidget(QWidget):
             lo, hi = self._bounds()
             shift = -(x - ox) / max(1.0, self._plot_rect().width()) * (v1 - v0)
             new0 = max(lo, min(hi - (v1 - v0), v0 + shift))
-            self._view = (new0, new0 + (v1 - v0))
+            self._set_view(new0, new0 + (v1 - v0))
             self.update()
         elif self._mode == "select":
             t = self._x_to_t(x)
