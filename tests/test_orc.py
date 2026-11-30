@@ -398,6 +398,29 @@ class OrcQtTests(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(self.controller.status.busy)
 
+    def use_fake_board(self):
+        """Rebuild the controller with a probe that only logs into the transport calls."""
+        calls = self.transport.calls
+
+        class FakeBoard:
+            find_error = None
+
+            def find_audio_dk(self):
+                calls.append('find')
+                if self.find_error:
+                    raise self.find_error
+                return '1050'
+
+            def reset(self, serial):
+                calls.append(('reset', serial))
+
+        board = FakeBoard()
+        self.controller.shutdown()
+        self.controller = OrcController(transport_factory=lambda: self.transport, board_reset=board)
+        self.addCleanup(self.controller.shutdown)
+        self.controller.error.connect(self.errors.append)
+        return board
+
     def connect_stream(self):
         """Establish a fake connection with notification-before-START ordering."""
         self.assertTrue(self.controller.connect('orc'))
@@ -518,6 +541,19 @@ class OrcQtTests(unittest.TestCase):
         page._refresh()
         self.assertEqual(page.roll_label.text(), 'Roll: —')
         self.assertIn('no current reading', page.imu_label.text())
+
+    def test_graph_status_messages_share_one_row(self):
+        """Audio, link and BMI270 messages sit side by side above the plots."""
+        page = self.screen()
+        page.show_page('graphs')
+        page.resize(1280, 800)
+        page.show()
+        self.app.processEvents()
+        labels = (page.audio_status, page.link_label, page.imu_label, page.pitch_label)
+        centers = [label.geometry().center().y() for label in labels]
+        self.assertLessEqual(max(centers) - min(centers), 1)
+        for left, right in zip(labels, labels[1:]):
+            self.assertLess(left.geometry().right(), right.geometry().left())
 
     def test_imu_uses_one_plot_with_two_colors_and_shared_time_axis(self):
         """Render pitch, roll and yaw in degrees without hiding the original signals."""
@@ -794,6 +830,62 @@ class OrcQtTests(unittest.TestCase):
         self.assertTrue(page.plots[2].isHidden())
         texts = [label.text() for label in page.graphs_page.findChildren(QLabel)]
         self.assertEqual([text for text in texts if text.startswith(('Recebidos', 'RX '))], [])
+
+    def test_reset_disconnects_between_finding_and_resetting_the_dk(self):
+        """The session ends only once the probe is found, and before the reset."""
+        self.use_fake_board()
+        done = []
+        self.controller.reset_done.connect(done.append)
+        self.connect_stream()
+        self.transport.calls.clear()
+        self.assertTrue(self.controller.reset_board())
+        self.settle()
+        self.assertEqual(self.transport.calls, [
+            'find', ('write', ORC_CONTROL_UUID, b'\x02', True), ('unsubscribe', ORC_TELEMETRY_UUID),
+            'disconnect', ('reset', '1050')])
+        self.assertFalse(self.controller.status.connected)
+        self.assertEqual(done, ['1050'])
+        self.assertEqual(self.errors, [])
+
+    def test_reset_without_a_probe_keeps_the_session(self):
+        """A missing tool or board reports an error and leaves streaming alone."""
+        board = self.use_fake_board()
+        board.find_error = RuntimeError('Nenhum Audio DK')
+        self.connect_stream()
+        self.transport.calls.clear()
+        self.controller.reset_board()
+        self.settle()
+        self.assertEqual(self.transport.calls, ['find'])
+        self.assertTrue(self.controller.status.streaming)
+        self.assertEqual(self.errors, ['Nenhum Audio DK'])
+
+    def test_reset_button_works_connected_or_not_and_releases_the_shell(self):
+        """The graphs page resets the DK and the shell returns to Not connected."""
+        self.use_fake_board()
+        workbench, catalog = create_default_prescription_services(Path(self.directory.name) / 'library')
+        window = MainWindow(FakeController(), catalog, workbench)
+        self.addCleanup(window.close)
+        page_factory = lambda **kwargs: self.screen(**kwargs)
+        with patch('tiresias_workstation.presentation.orc_screen.OrcScreen', side_effect=page_factory):
+            window._orc_graphs_button.click()
+        page = window.orc_screen
+        self.assertEqual(page.reset_button.text(), '↻ Reset DK')
+        self.assertTrue(page.reset_button.isEnabled())
+        page.reset_button.click()
+        self.assertFalse(page.reset_button.isEnabled())
+        self.settle()
+        self.assertIn('DK reiniciado (S/N 1050)', page.notice.text())
+        self.assertTrue(window._connections.scan())
+        self.settle()
+        self.assertTrue(window._connections.connect('orc'))
+        self.settle()
+        self.assertTrue(window._connections.connected)
+        page.reset_button.click()
+        self.settle()
+        self.assertFalse(window._connections.connected)
+        self.assertEqual(window._connection_badge.text(), 'Not connected')
+        self.assertTrue(window._mode_slider.isEnabled())
+        self.assertIn('DK reiniciado', page.notice.text())
 
     def test_shell_navigation_guards_and_optional_preview(self):
         """Open ORC in the existing stack and keep DSP navigation independent."""

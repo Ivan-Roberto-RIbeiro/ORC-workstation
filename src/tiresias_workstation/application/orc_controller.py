@@ -16,13 +16,14 @@ import time
 from PySide6.QtCore import QObject, Signal
 
 from tiresias_workstation.adapters.bleak_adapter import BleakDeviceTransport
+from tiresias_workstation.adapters.orc_jlink import JLinkBoardReset
 from tiresias_workstation.adapters.orc_protocol import (
     ORC_CONFIG_KEY, ORC_CONTROL_UUID, ORC_DIAG_KEY, ORC_FEATURES_UUID, ORC_SERVICE_UUID, ORC_TELEMETRY_UUID,
     ORC_SETTINGS_UUID, decode_orc_diag, decode_orc_features, decode_orc_packet,
     decode_orc_sensor_config, decode_orc_settings, encode_orc_sensor_config, encode_orc_settings,
 )
 from tiresias_workstation.application.orc_capture import OrcCapture
-from tiresias_workstation.domain.devices import DeviceTransport
+from tiresias_workstation.domain.devices import BoardReset, DeviceTransport
 from tiresias_workstation.domain.orc import OrcDiag, OrcFeatures, OrcSensorConfig, OrcSettings
 
 
@@ -72,6 +73,7 @@ class OrcController(QObject):
         devices_found(object): Emits a list of ORC DiscoveredDevice snapshots.
         error(str): Emits actionable backend/decoder/recording failure text.
         saved(str): Emits the full path after a WAV is successfully written.
+        reset_done(str): Emits the J-Link serial number after the DK was reset.
 
     Attributes:
         capture: Thread-safe application store, polled by the UI at 20 Hz.
@@ -81,15 +83,18 @@ class OrcController(QObject):
     devices_found = Signal(object)
     error = Signal(str)
     saved = Signal(str)
+    reset_done = Signal(str)
 
     def __init__(self, *, transport_factory: Callable[[], DeviceTransport] = BleakDeviceTransport,
-                 scan_timeout: float = 5.0, connection_timeout: float = 15.0) -> None:
+                 scan_timeout: float = 5.0, connection_timeout: float = 15.0,
+                 board_reset: BoardReset | None = None) -> None:
         """Start the worker without accessing the Bluetooth adapter.
 
         Args:
             transport_factory: Factory called on the worker; injectable for tests.
             scan_timeout: Scan duration in seconds.
             connection_timeout: Connection deadline in seconds.
+            board_reset: Debug-probe reset; the J-Link adapter when omitted.
 
         Raises:
             RuntimeError: If the worker cannot initialize.
@@ -97,6 +102,7 @@ class OrcController(QObject):
         super().__init__()
         self.capture = OrcCapture()
         self._factory = transport_factory
+        self._board_reset = board_reset or JLinkBoardReset()
         self._usb = False
         self._uart = False
         self._diag: OrcDiag | None = None
@@ -207,6 +213,17 @@ class OrcController(QObject):
     def disconnect(self) -> bool:
         """Request ordered STOP, unsubscribe and disconnection."""
         return self._submit("disconnect")
+
+    def reset_board(self) -> bool:
+        """Reset the Audio DK over its debug cable, connected or not.
+
+        An active session is closed first, only after the board is found.
+
+        Returns:
+            Whether the request was scheduled; the outcome arrives through
+            ``reset_done`` or ``error``.
+        """
+        return self._submit("reset")
 
     def read_settings(self) -> bool:
         """Request an explicit settings read on the transport owner loop."""
@@ -328,6 +345,8 @@ class OrcController(QObject):
                 self.capture.stop_recording()
             elif operation == "disconnect":
                 await self._disconnect()
+            elif operation == "reset":
+                await self._reset_board()
             elif operation == "read_settings":
                 await self._load_settings()
             elif operation == "apply_settings":
@@ -374,6 +393,21 @@ class OrcController(QObject):
                 self._busy = False
                 self._operation = ""
             self._publish()
+
+    async def _reset_board(self) -> None:
+        """Find the probe, release the session, then reset off the owner loop."""
+        # Find the board first: a missing tool or probe must leave the session intact.
+        serial = await asyncio.to_thread(self._board_reset.find_audio_dk)
+        if self._connected:
+            try:
+                await asyncio.wait_for(self._disconnect(), 10)
+            except Exception:
+                # A hung DK cannot answer STOP and must not block its own reset;
+                # _disconnect has already invalidated the session.
+                pass
+        await asyncio.to_thread(self._board_reset.reset, serial)
+        if not self._closed:
+            self.reset_done.emit(serial)
 
     async def _connect(self, address: str) -> None:
         """Bind callbacks to a connection generation and roll back partial setup."""

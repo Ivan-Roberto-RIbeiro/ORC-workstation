@@ -301,7 +301,11 @@ antes do Play.
 
 ### Bit rate da comunicação (ORC → Gráficos)
 
-A linha **Comunicação**, abaixo do status do áudio, mostra:
+Acima dos gráficos, uma única linha reúne, da esquerda para a direita, o status do
+áudio, a comunicação, o estado do BMI270 e os valores de Pitch/Roll/Yaw. As três
+mensagens quebram o texto dentro da própria coluna quando falta largura.
+
+O trecho **Comunicação** dessa linha mostra:
 
 - No modo UART: `Link UART 115200 baud · recebendo X kbit/s (Y % da linha 8N1)`.
   São todos os bytes recebidos do DK no último segundo, incluindo DIAG,
@@ -338,6 +342,28 @@ Em `C:\ORC-workstation`, a interface principal (`presentation/main_window.py`) f
 - **Quadro Dicionário de Hardware (2 colunas)**: na página `CONFIG → Status` (`OrcScreen._build_hardware_dictionary()`), há um quadro visual em duas colunas lado a lado: a primeira coluna descreve o que cada botão do Audio DK faz (`VOL-`/`P0.02`, `VOL+`/`P0.03`, `Gate`/`P0.06` e `Zero IMU`/`P0.05`), e a segunda coluna lista o pino de cada sinal dos sensores (`sEMG L` em `A0/P0.04`, `sEMG R` em `A3/P0.07`, `GND`, `IMU BMI270` em `SDA P1.02`/`SCL P1.03`, `Microfone` em `P14 LINE IN TIP / CS47L63 IN2L` e `UART0 VCOM0` em `TX P1.05`/`RX P1.04`).
 - **ANÁLISE → Dashboard (`application/orc_ml_analyzer.py`, `presentation/orc_analysis_screen.py` e `presentation/orc_analysis_widgets.py`)**: quatro abas; o cabeçalho com o slider de modos e o `Device Connection` fica oculto nesta página. **Revisar**: barras de seleção e de rótulo, linha do tempo de 3 faixas na largura toda com zoom (roda), pan (botão direito), cursor de reprodução, rotulagem por arraste, ajuste das bordas e remoção (Del), cartões de métricas da janela (sEMG 1, sEMG 2, microfone, IMU) embaixo e painel de vídeo à direita, fechado por padrão e aberto pelo botão `🎬 Vídeo` (`●` quando há vídeo carregado; fechar pausa). **Eventos**: tabela das janelas rotuladas; duplo clique volta para Revisar. **Reprodução** (presentation/orc_playback.py): o botão Play toca o microfone da gravação pelo processo auxiliar OrcAudio (PCM8 a 2000 ou 4000 Hz; outras taxas são reamostradas para 4000 Hz), no trecho selecionado ou a partir do cursor, com volume de 1 a 16 vezes; o cursor segue um relógio iniciado quando a saída abre e o vídeo aberto acompanha. Sem saída de áudio, o cursor corre mudo e o aviso mostra o motivo. Com zoom, a barra de rolagem sob os gráficos percorre a gravação. A conversão para a taxa da saída (`PcmEncoder`, usada também pelo Listen) interpola com sinc janelada (Kaiser) de 32 coeficientes, com atraso de 16 amostras da origem (8 ms a 2000 Hz, 4 ms a 4000 Hz). A linha do tempo guarda a imagem dos sinais e redesenha só o cursor. Classes editáveis; rótulos salvos automaticamente em `nome.labels.json` ao lado do `.mat`. **Machine Learning**: 25 features por janela, PCA 2D, seletor (`Centróide`, `k-NN`, `Naive Bayes`) e acurácia leave-one-out geral e por classe, com mínimo de 5 amostras por classe. **Exportar**: `.csv`, `.mat` e `.h` (C ANSI, sempre por centróide, para o nRF5340). Removidos: mapa anatômico, demo, espectrograma, ranking Fisher, matriz de confusão gráfica, auto-detecção e fatiamento em janelas.
 - **Webcam Sincronizada (`presentation/orc_webcam.py`)**: botão `📷 Webcam` em `RECORD → Gráficos`. Ao ligar o preview, o app pede confirmação própria (uma vez por execução) e, em seguida, a permissão de câmera do Windows (`QCameraPermission`); a câmera só abre após as duas. Sem preview ligado, a gravação segue só com sensores. Grava `.mp4` (H.264) em `t = 0` de `Gravar WAV` e salva `nome.mp4` ao lado de `nome.mat`. No Dashboard, `OrcWebcamPlayer` (painel `🎬 Vídeo`) carrega o `.mp4` homônimo, toca o trecho ou o vídeo todo e move o cursor da linha do tempo.
+
+## Reset do DK pelo J-Link — 30/11/2026
+
+O botão **↻ Reset DK**, em **RECORD → Gráficos** (à direita das caixinhas
+**Mostrar**), reinicia o nRF5340 Audio DK pela sonda J-Link embarcada. Exige o
+cabo **USB de debug** ligado ao notebook, também nos modos Bluetooth e USB
+gateway. Não depende do firmware, não grava nem apaga a memória.
+
+1. `adapters/orc_jlink.py` procura o `nrfutil` no `PATH` e depois em
+   `C:\ncs\toolchains\*\nrfutil` (definindo `NRFUTIL_HOME`).
+2. `nrfutil --json device list` precisa mostrar **exatamente um** J-Link com
+   placa `PCA10121`. O gateway (`PCA10095`) nunca é reiniciado; sem Audio DK, ou
+   com dois, aparece um erro e a sessão continua como estava.
+3. Se houver conexão, a workstation a encerra (espera de até 10 s) e então roda
+   `nrfutil --json device reset --serial-number <S/N> --reset-kind RESET_PIN`,
+   equivalente ao botão RESET da placa (os dois núcleos).
+4. Cada chamada tem limite de 30 s e roda fora da thread da interface.
+
+Gravação em andamento é encerrada (vídeo inclusive) e continua disponível para
+salvar. A reconexão é manual, em **CONNECTION → Devices**. A configuração de
+sensores do modo UART é volátil e volta ao padrão. Fora do Windows, o `nrfutil`
+precisa estar no `PATH`.
 
 ## Auditoria de código morto e remoção do future `_closed` do USB — 21/11/2026
 

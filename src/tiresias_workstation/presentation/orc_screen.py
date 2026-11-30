@@ -89,6 +89,7 @@ class OrcScreen(QWidget):
         self.controller.devices_found.connect(self._devices_found)
         self.controller.error.connect(self._error)
         self.controller.saved.connect(self._saved)
+        self.controller.reset_done.connect(self._reset_done)
         self._audio.failed.connect(self._audio_failed)
         self._audio.opened.connect(self._audio_opened)
         self._audio.outputs_ready.connect(self._outputs_ready)
@@ -184,6 +185,9 @@ class OrcScreen(QWidget):
         self.analyze_button = QPushButton("📊 Dashboard ML")
         self.analyze_button.setToolTip("Abrir o Dashboard de Análise, Rotulagem e Machine Learning com os dados atuais.")
         self.analyze_button.clicked.connect(self.analysis_requested.emit)
+        self.reset_button = QPushButton("↻ Reset DK")
+        self.reset_button.setToolTip("Reinicia o nRF5340 Audio DK pelo J-Link (cabo USB de debug). "
+                                     "Interrompe a transmissão e desconecta.")
         for widget in (
             self.start_button,
             self.stop_button,
@@ -341,14 +345,13 @@ class OrcScreen(QWidget):
         self.audio_status = QLabel("Audio off · Select Listen while streaming.")
         self.audio_status.setWordWrap(True)
         self.audio_status.setObjectName("pageSubtitle")
-        self.graphs_layout.addWidget(self.audio_status)
         self.link_label = QLabel("Link: —")
         self.link_label.setWordWrap(True)
         self.link_label.setAccessibleName("Bit rate da comunicação")
         self.link_label.setToolTip("UART: bytes recebidos do DK no último segundo (todos os quadros, com CRC), "
                                    "ocupação da linha 8N1 e taxa dos pacotes antes/depois do LZ4.")
-        self.graphs_layout.addWidget(self.link_label)
-        imu_row = QHBoxLayout()
+        info_row = QHBoxLayout()
+        info_row.setSpacing(18)
         self.imu_label = QLabel("BMI270 · waiting for real sensor data")
         self.pitch_label = QLabel("Pitch: —")
         self.roll_label = QLabel("Roll: —")
@@ -359,11 +362,16 @@ class OrcScreen(QWidget):
         self.pitch_label.setAccessibleName("BMI270 pitch in signed integer degrees")
         self.roll_label.setAccessibleName("BMI270 roll in signed integer degrees")
         self.yaw_label.setAccessibleName("BMI270 relative yaw in signed integer degrees")
-        imu_row.addWidget(self.imu_label, 1)
-        imu_row.addWidget(self.pitch_label)
-        imu_row.addWidget(self.roll_label)
-        imu_row.addWidget(self.yaw_label)
-        self.graphs_layout.addLayout(imu_row)
+        # The three messages wrap inside their own column, so long UART or error
+        # text never widens the window.
+        self.imu_label.setWordWrap(True)
+        info_row.addWidget(self.audio_status, 2)
+        info_row.addWidget(self.link_label, 3)
+        info_row.addWidget(self.imu_label, 2)
+        info_row.addWidget(self.pitch_label)
+        info_row.addWidget(self.roll_label)
+        info_row.addWidget(self.yaw_label)
+        self.graphs_layout.addLayout(info_row)
         # UART test mode only: per-sensor/per-channel status from the DK DIAG frame.
         self.status_panel = OrcStatusPanel()
         self.status_panel.hide()
@@ -399,6 +407,8 @@ class OrcScreen(QWidget):
             selection_row.addWidget(check)
             self.graph_checks.append(check)
         selection_row.addStretch()
+        # Kept out of the full toolbar, which would clip its labels at the minimum width.
+        selection_row.addWidget(self.reset_button)
         self.graphs_layout.addLayout(selection_row)
         self.graph_scroll = QScrollArea()
         self.graph_scroll.setWidgetResizable(True)
@@ -415,6 +425,7 @@ class OrcScreen(QWidget):
         self.disconnect_button.clicked.connect(self.controller.disconnect)
         self.start_button.clicked.connect(self._start_stream)
         self.stop_button.clicked.connect(self._stop_stream)
+        self.reset_button.clicked.connect(self._reset_dk)
         self.record_button.clicked.connect(self._record)
         self.save_button.clicked.connect(self._save)
         self.listen_button.toggled.connect(self._listen)
@@ -617,6 +628,18 @@ class OrcScreen(QWidget):
         if not self.controller.stop():
             self._error("STOP was not scheduled. Check the connection and pending operation.")
 
+    @Slot()
+    def _reset_dk(self) -> None:
+        """Request a J-Link reset and say what is happening while the tool runs."""
+        self.notice.setText("Reiniciando o DK pelo J-Link…")
+        if not self.controller.reset_board():
+            self._error("O reset não foi agendado. Aguarde a operação em andamento.")
+
+    @Slot(str)
+    def _reset_done(self, serial: str) -> None:
+        """Confirm the reset; the session stays closed until the user reconnects."""
+        self.notice.setText(f"DK reiniciado (S/N {serial}). Reconecte em CONNECTION → Devices.")
+
     @Slot(object)
     def _state_changed(self, status: OrcStatus) -> None:
         """Apply queued lifecycle changes and release competing shell controls."""
@@ -637,7 +660,11 @@ class OrcScreen(QWidget):
         elif not status.busy and previous.operation == "stop" and not status.streaming:
             self.notice.setText("Stream paused. Last received traces remain visible.")
         elif previous.connected and not status.connected:
-            self.notice.setText("DK disconnected. Last received traces remain visible.")
+            if status.operation == "reset":
+                # The capture already stopped the take; end the synchronized video too.
+                self.webcam_recorder.stop_take()
+            else:
+                self.notice.setText("DK disconnected. Last received traces remain visible.")
         active = status.connected or status.busy and status.operation != "save"
         self.activity_changed.emit(active)
         if not status.streaming and (self._listening or self._audio_pending):
@@ -982,6 +1009,8 @@ class OrcScreen(QWidget):
         self._refresh_features()
         self._refresh_device_settings()
         self.stop_button.setEnabled(idle and state.streaming)
+        # The probe reset works without a session, which is when a DK may need it most.
+        self.reset_button.setEnabled(idle)
         self.record_button.setEnabled(idle and (state.streaming or snapshot.recording))
         self.record_button.setText("Parar gravação" if snapshot.recording else "Gravar WAV")
         self.save_button.setEnabled(idle and not snapshot.recording and snapshot.recording_bytes > 0)
@@ -991,7 +1020,8 @@ class OrcScreen(QWidget):
         fresh = state.streaming and new_data and now - snapshot.last_received <= 1
         if state.busy:
             action = {"read_settings": "lendo configuração", "apply_settings": "aplicando configuração",
-                      "read_config": "lendo sensores", "apply_config": "aplicando sensores"}.get(
+                      "read_config": "lendo sensores", "apply_config": "aplicando sensores",
+                      "reset": "reiniciando o DK"}.get(
                           state.operation, state.operation)
             connection = f"ORC: {action}…"
         elif state.streaming and fresh:

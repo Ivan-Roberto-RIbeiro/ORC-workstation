@@ -1,5 +1,43 @@
 # Registro de intervenções de IA
 
+## 2026-11-30: botão de reset do DK pelo J-Link
+
+**Objetivo.** Pedido do usuário: botão para reiniciar o DK; escolhido o caminho
+J-Link (sem alterar firmware). Na mesma conversa, o usuário confirmou que o
+áudio corrigido em 26/11 funcionou.
+
+**Código.** Novo `adapters/orc_jlink.py`; `domain/devices.py` (protocolo
+`BoardReset`); `application/orc_controller.py` (`reset_board`, sinal
+`reset_done`, parâmetro `board_reset`); `presentation/orc_screen.py` (botão e
+avisos). Testes: novo `tests/test_orc_jlink.py` e três em `tests/test_orc.py`.
+Funcionamento descrito em `docs/orc.md`.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Reset do DK pelo app | não havia | `RESET_PIN` no J-Link `PCA10121` | Equivale ao botão da placa e evita o gateway |
+| Limite por chamada do `nrfutil` | não havia | 30 s | Não prender a operação |
+| Espera para encerrar a sessão antes do reset | não havia | 10 s | DK travado não pode impedir o próprio reset |
+
+**Bibliotecas e ferramentas.** Sem dependência Python nova; PySide6 6.11.1.
+Externas verificadas por `--version`/`--help`, sem acessar a placa: nrfutil
+8.1.1, nrfutil-device 2.17.5 (toolchain `936afb6332`, NCS v3.3.0). O
+nrfutil-device avisa que foi testado com J-Link V9.24a; instalado V9.82.
+
+**Impacto entre projetos.** Nenhum em firmware ou gateway.
+
+**Verificações (Windows, offscreen).** Os testes novos falharam antes da
+implementação e passaram depois; `unittest discover -s tests`: 204 testes, OK;
+`compileall -q src tests` e `git diff --check`: código 0. Capturas em 1128×680 e
+960×680 conferidas; o botão saiu da barra superior porque cortava rótulos em 960.
+Uma primeira execução filtrada, antes da implementação, travou e foi
+interrompida; a repetição com os mesmos testes após a implementação terminou
+normalmente e a causa não foi determinada.
+
+**Limitações e pendências.** Nenhum reset real foi executado. O formato da saída
+de `device list` segue o leitor do Zephyr (`runners/nrfutil.py`) e o campo
+`devkit.boardVersion` não foi conferido com uma placa. Falta o usuário validar o
+botão com o DK ligado.
+
 ## 2026-11-30: gráficos selecionáveis e remoção da linha de contadores
 
 **Objetivo.** Pedido do usuário: tirar a linha de contadores de **RECORD →
@@ -319,3 +357,45 @@ sincronização pendente.
 `tests/` nesta intervenção e não foram investigadas. Entre elas: um backend de
 áudio falso não aceita o argumento `source_rate`, e um teste espera a mensagem
 `v4 required`, diferente da atual.
+
+## 30/11/2026 — Status de áudio, comunicação e BMI270 em uma linha
+
+**Objetivo.** Colocar em uma única linha as três mensagens acima dos gráficos
+ORC, antes empilhadas em três linhas.
+
+**Alterações.**
+
+| Arquivo | Alteração |
+|---|---|
+| `src/tiresias_workstation/presentation/orc_screen.py` | `audio_status`, `link_label` e `imu_label` passam a dividir um `QHBoxLayout` com Pitch/Roll/Yaw; `imu_label` quebra texto |
+| `tests/test_orc.py` | Teste do alinhamento horizontal das mensagens |
+| `docs/orc.md` | Descrição da linha de status |
+
+**Parâmetros.**
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Linhas de status acima dos gráficos | 3 | 1 | Pedido do usuário; sobra altura para os gráficos |
+| Espaçamento entre itens | padrão do Qt | 18 px | Separar as mensagens lado a lado |
+| Proporção de largura áudio : comunicação : BMI270 | não se aplicava | 2 : 3 : 2 | A mensagem de comunicação é a mais longa |
+
+**Bibliotecas e versões.** Sem dependências novas; PySide6 >=6.8,<7 (faixa
+declarada).
+
+**Impacto entre projetos.** Nenhum em firmware ou gateway.
+
+**Verificações (Windows, Git Bash).**
+
+- Teste novo falhou antes da alteração (diferença vertical de 44 px) e passou
+  na suíte completa depois.
+- `compileall -q src tests`: código 0.
+- `unittest discover -s tests -v` com `QT_QPA_PLATFORM=offscreen`: 205 testes,
+  sem falhas.
+- Capturas da página Gráficos com transporte falso, sem exibir janela, em
+  1280 px e 960 px: uma linha nas duas larguras; em 960 px as mensagens ocupam
+  duas linhas de texto dentro das próprias colunas.
+- `git diff --check`: apontou uma linha em branco no fim deste registro,
+  removida, e passou na repetição.
+
+**Limitações.** Não conferido com hardware, nem no modo UART com o texto mais
+longo do link. `git diff --check` não cobre arquivos não rastreados.

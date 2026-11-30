@@ -34,6 +34,30 @@ class DiscoveredDevice:
     is_tiresias: bool = False
 
 
+class BoardReset(Protocol):
+    """Describe a hardware reset that needs no cooperation from device firmware.
+
+    Calls block and run outside the UI thread.
+    """
+
+    def find_audio_dk(self) -> str:
+        """Return the debug probe serial number of the single connected Audio DK.
+
+        Raises:
+            RuntimeError: If no unambiguous board can be found.
+        """
+
+    def reset(self, serial: str) -> None:
+        """Restart the board identified by ``serial``.
+
+        Args:
+            serial: Value returned by :meth:`find_audio_dk`.
+
+        Raises:
+            RuntimeError: If the reset cannot be performed.
+        """
+
+
 class DeviceTransport(Protocol):
     """Describe the Bluetooth operations required by the application.
 
