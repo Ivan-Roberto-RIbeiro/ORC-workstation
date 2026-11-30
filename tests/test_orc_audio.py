@@ -4,6 +4,7 @@ import struct
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 from PySide6.QtCore import QByteArray, QObject, Signal
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QtAudio
 from PySide6.QtWidgets import QApplication
@@ -107,10 +108,12 @@ class EncoderTests(unittest.TestCase):
             ("UInt8", "B", (0, 128, 255)),
             ("Float", "f", (-1.0, 0.0, 1.0)),
         ):
-            with self.subTest(kind=kind):
-                raw = PcmEncoder(2000, 2, kind).encode((-128, 0, 127), gain=2)
-                self.assertEqual(struct.unpack("<6" + code, raw),
-                                 tuple(v for x in expected for v in (x, x)))
+            for sample, level in zip((-128, 0, 127), expected):
+                with self.subTest(kind=kind, sample=sample):
+                    # A held level settles to its exact value after the filter delay.
+                    raw = PcmEncoder(2000, 2, kind).encode((sample,) * 80, gain=2)
+                    values = struct.unpack("<160" + code, raw)
+                    self.assertEqual(values[-2:], (level, level))
 
     def test_44100_phase_and_two_khz_duration_are_chunk_independent(self):
         source = tuple(range(-100, 100)) * 10
@@ -119,6 +122,18 @@ class EncoderTests(unittest.TestCase):
         chunks = b"".join(encoder.encode(source[i:i+7]) for i in range(0, len(source), 7))
         self.assertEqual(chunks, continuous)
         self.assertEqual(len(continuous), 44100 * 2 * 4)
+
+    def test_upsampling_adds_no_spurious_high_frequencies(self):
+        for tone_hz in (300, 700):
+            with self.subTest(tone_hz=tone_hz):
+                source = np.rint(100 * np.sin(2 * np.pi * tone_hz * np.arange(4000) / 2000))
+                raw = PcmEncoder(48000, 1).encode(tuple(int(v) for v in source))
+                output = np.frombuffer(raw, "<i2").astype(float)[4800:-4800]
+                power = np.abs(np.fft.rfft(output * np.hanning(len(output)))) ** 2
+                frequencies = np.fft.rfftfreq(len(output), 1 / 48000)
+                self.assertLess(power[frequencies > 1100].sum() / power.sum(), 0.001)
+                # The tone itself keeps its level: 100/128 of full scale.
+                self.assertAlmostEqual(np.abs(output).max() / 32768, 100 / 128, delta=0.03)
 
     def test_invalid_format_and_gain(self):
         for args in ((1000, 2), (48000, 0), (48000, 2, "Unknown")):
@@ -162,9 +177,9 @@ class AudioSinkTests(unittest.TestCase):
         self.assertEqual(sink.fmt.sampleFormat(), QAudioFormat.SampleFormat.Float)
         self.assertEqual(sink.fmt.channelCount(), 2)
         self.assertEqual(sink.volume, 1)
-        self.audio.feed((-64, 64) * 20)
+        self.audio.feed((-64,) * 40)
         self.assertEqual(len(sink.output.data), 960 * 2 * 4)
-        self.assertEqual(struct.unpack("<f", sink.output.data[:4]), (-.5,))
+        self.assertEqual(struct.unpack("<f", sink.output.data[-4:]), (-.5,))
         self.assertIn("Fake speakers", self.opened[-1])
         self.assertFalse(self.errors)
 

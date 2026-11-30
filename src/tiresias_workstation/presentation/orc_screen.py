@@ -342,11 +342,6 @@ class OrcScreen(QWidget):
         self.audio_status.setWordWrap(True)
         self.audio_status.setObjectName("pageSubtitle")
         self.graphs_layout.addWidget(self.audio_status)
-        self.metrics = QLabel("RX 0 · Lost 0 · Invalid 0")
-        self.metrics.setWordWrap(True)
-        self.metrics.setToolTip("Bitrate: bits dos pacotes ORC válidos recebidos no último segundo, antes de descomprimir. "
-                                "Não inclui overhead BLE/USB nem retransmissões.")
-        self.graphs_layout.addWidget(self.metrics)
         self.link_label = QLabel("Link: —")
         self.link_label.setWordWrap(True)
         self.link_label.setAccessibleName("Bit rate da comunicação")
@@ -392,6 +387,19 @@ class OrcScreen(QWidget):
         for plot in (*self.plots, self.imu_plot):
             graph_layout.addWidget(plot, 1)
         self.plots[2].hide()
+        # Display selection only: hidden plots keep receiving and recording data.
+        selection_row = QHBoxLayout()
+        selection_row.setSpacing(18)
+        selection_row.addWidget(QLabel("Mostrar:"))
+        self.graph_checks = []
+        for text, plot in (("Microfone", self.plots[0]), ("sEMG", self.plots[1]), ("IMU", self.imu_plot)):
+            check = QCheckBox(text)
+            check.setChecked(True)
+            check.toggled.connect(plot.setVisible)
+            selection_row.addWidget(check)
+            self.graph_checks.append(check)
+        selection_row.addStretch()
+        self.graphs_layout.addLayout(selection_row)
         self.graph_scroll = QScrollArea()
         self.graph_scroll.setWidgetResizable(True)
         self.graph_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -511,6 +519,9 @@ class OrcScreen(QWidget):
             raise ValueError("Unknown ORC page.")
         self._current_page = page
         self.page_title.setText(PAGE_TITLES[page])
+        # The graphs page gives the heading's height to the plots.
+        self.page_title.setVisible(page != "graphs")
+        self.subtitle.setVisible(page != "graphs")
         if page == "graphs":
             self.pages.setCurrentWidget(self.graphs_page)
         else:
@@ -991,17 +1002,12 @@ class OrcScreen(QWidget):
             connection = (f"START accepted / waiting for valid packets · {elapsed:.1f} s · {state.address}"
                           if not new_data else f"Stream stalled / no recent packets · {elapsed:.1f} s · {state.address}")
             if elapsed >= 2:
-                connection += " · Check DK RTT and Invalid count."
+                connection += " · Check DK RTT."
         elif state.connected:
             connection = f"Connected / paused · {state.address}"
         else:
             connection = "Não conectado · Selecione e conecte o ORC em Devices." if self._external_connection else "Not connected · Scan and select an ORC device."
         self.connection_label.setText(connection)
-        self.metrics.setText(f"Recebidos {snapshot.received} · Perdidos {snapshot.lost} · Inválidos {snapshot.invalid} · "
-                             f"Bitrate {(snapshot.bitrate_bps if state.streaming else 0) / 1000:.1f} kbit/s · "
-                             f"Recording {snapshot.recording_bytes / snapshot.recording_rate_hz:.1f} s"
-                             + (" · Unsaved" if snapshot.unsaved else "")
-                             + (f" · {snapshot.truncated_gaps} gap(s) capped at 5 s" if snapshot.truncated_gaps else ""))
         self.link_label.setText(self._link_text(state, snapshot))
         packet = snapshot.packet
         if packet and packet.pitch is not None:

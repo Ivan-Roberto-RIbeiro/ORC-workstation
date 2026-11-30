@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QColorDialog,
     QDialog,
@@ -97,9 +97,14 @@ class TimelineWidget(QWidget):
         self._anchor_s = 0.0
         self._pan_origin: tuple[float, float, float] | None = None
         self._ranges = (16.0, 100.0, 25.0)
+        # Everything but the cursor is rendered once and reused while unchanged.
+        self._cache: QPixmap | None = None
+        self._cache_key: tuple | None = None
+        self._revision = 0
 
     def set_dataset(self, dataset: OrcAnalysisDataset | None) -> None:
         """Bind a dataset, reset zoom to the full recording and cache the vertical ranges."""
+        self._revision += 1
         self._dataset = dataset
         self._selection = None
         self._active = -1
@@ -376,8 +381,39 @@ class TimelineWidget(QWidget):
             super().keyPressEvent(event)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
-        """Draw tracks, labels, selection, playback cursor and time axis."""
+        """Blit the cached signals, rendering them again only if needed, then the cursor."""
+        key = self._static_key()
+        if self._cache is None or key != self._cache_key:
+            ratio = self.devicePixelRatioF()
+            self._cache = QPixmap(self.size() * ratio)
+            self._cache.setDevicePixelRatio(ratio)
+            cache_painter = QPainter(self._cache)
+            cache_painter.setFont(self.font())
+            self._paint_static(cache_painter)
+            cache_painter.end()
+            self._cache_key = key
         painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._cache)
+        if self._dataset is not None and self._cursor_s is not None:
+            plot = self._plot_rect()
+            cx = self._t_to_x(self._cursor_s)
+            if plot.left() <= cx <= plot.right():
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setPen(QPen(QColor("#dc2626"), 1.6))
+                painter.drawLine(QPointF(cx, plot.top() - 4), QPointF(cx, plot.bottom()))
+
+    def _static_key(self) -> tuple:
+        """Describe everything drawn except the cursor.
+
+        Labels are compared by value because the dashboard edits them in place.
+        """
+        ds = self._dataset
+        segments = () if ds is None else tuple((s.start_s, s.end_s, s.label) for s in ds.segments)
+        return (self.width(), self.height(), self.devicePixelRatioF(), self._revision, self._view,
+                self._selection, self._active, tuple(self._colors.items()), segments)
+
+    def _paint_static(self, painter: QPainter) -> None:
+        """Draw tracks, signals, labels, selection and time axis."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self.rect(), QColor("#ffffff"))
         plot = self._plot_rect()
@@ -437,12 +473,6 @@ class TimelineWidget(QWidget):
             painter.fillRect(sel, QColor(37, 99, 235, 28))
             painter.setPen(QPen(QColor("#1d4ed8"), 1.6, Qt.PenStyle.DashLine))
             painter.drawRect(sel)
-
-        if self._cursor_s is not None:
-            cx = self._t_to_x(self._cursor_s)
-            if plot.left() <= cx <= plot.right():
-                painter.setPen(QPen(QColor("#dc2626"), 1.6))
-                painter.drawLine(QPointF(cx, plot.top() - 4), QPointF(cx, plot.bottom()))
 
         self._paint_axis(painter, plot)
 

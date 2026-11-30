@@ -215,6 +215,30 @@ class DashboardPlaybackTests(dashboard.OrcDashboardTestCase):
         screen._apply_dataset(shorter, None)
         self.assertFalse(screen.timeline_scrollbar.isEnabled())
 
+    def test_moving_the_cursor_does_not_redraw_the_signals(self):
+        screen = self.screen(segments=[OrcLabeledSegment(1.0, 2.0, "Repouso")])
+        timeline = screen.timeline
+        timeline.resize(700, 360)
+        with patch.object(timeline, "_paint_static", wraps=timeline._paint_static) as render:
+            for step in range(5):
+                timeline.set_cursor(4.0 + step * 0.1)
+                image = timeline.grab().toImage()
+            self.assertEqual(render.call_count, 1)
+            x = round(timeline._t_to_x(4.4) * image.devicePixelRatio())
+            column = [image.pixelColor(x + dx, image.height() // 2) for dx in (-1, 0, 1)]
+            self.assertTrue(any(c.red() > 180 and c.green() < 110 for c in column))
+            # Anything else that changes the picture renders it again.
+            screen._dataset.segments[0].end_s = 3.0
+            timeline.grab()
+            timeline.zoom(0.5, pivot_s=4.0)
+            timeline.grab()
+            timeline.clear_selection()
+            timeline.set_active_segment(0)
+            timeline.grab()
+            timeline.resize(650, 360)
+            timeline.grab()
+            self.assertEqual(render.call_count, 5)
+
     def test_video_buttons_are_disabled_without_a_video(self):
         player = OrcWebcamPlayer()
         self.addCleanup(player.deleteLater)

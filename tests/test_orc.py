@@ -13,7 +13,7 @@ import wave
 
 import lz4.block
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox
 
 from tiresias_workstation.adapters.orc_protocol import (
     HEADER, HEADER_YAW, IMU_YAW, ORC_CONTROL_UUID, ORC_SERVICE_UUID, ORC_TELEMETRY_UUID, decode_orc_packet,
@@ -195,11 +195,11 @@ class ProtocolCaptureTests(unittest.TestCase):
 
     def test_playback_mapping_and_duration(self):
         """Keep signal polarity, stereo channels and 2 kHz timing intact."""
-        raw = playback_bytes((-128, 0, 127), 48000, 2)
-        samples = struct.unpack('<144h', raw)
-        self.assertEqual(samples[:48], (-32768,) * 48)
-        self.assertEqual(samples[48:96], (0,) * 48)
-        self.assertEqual(samples[96:], (32512,) * 48)
+        for sample, level in ((-128, -32768), (0, 0), (127, 32512)):
+            raw = playback_bytes((sample,) * 80, 48000, 2)
+            samples = struct.unpack('<3840h', raw)
+            # The last millisecond is past the interpolation delay.
+            self.assertEqual(samples[-96:], (level,) * 96)
         self.assertEqual(len(playback_bytes((0,) * 40, 44100, 1)), 882 * 2)
 
     def test_imu_history_preserves_gaps_absence_and_session_boundaries(self):
@@ -751,6 +751,49 @@ class OrcQtTests(unittest.TestCase):
         self.assertTrue(ready)
         self.assertTrue(page.prepare_close())
         self.assertTrue(Path(path).exists())
+
+    def test_graphs_page_hides_header_title_and_summary(self):
+        """Only RECORD → Gráficos drops the mode header, page title and rate summary."""
+        workbench, catalog = create_default_prescription_services(Path(self.directory.name) / 'library')
+        window = MainWindow(FakeController(), catalog, workbench)
+        self.addCleanup(window.close)
+        page_factory = lambda **kwargs: self.screen(**kwargs)
+        with patch('tiresias_workstation.presentation.orc_screen.OrcScreen', side_effect=page_factory):
+            window._orc_graphs_button.click()
+        page = window.orc_screen
+        removed = (window._connection_header, page.page_title, page.subtitle)
+        self.assertEqual([widget.isHidden() for widget in removed], [True, True, True])
+        window._orc_record_button.click()
+        self.assertEqual([widget.isHidden() for widget in removed], [False, False, False])
+        window._orc_graphs_button.click()
+        self.assertEqual([widget.isHidden() for widget in removed], [True, True, True])
+        window._devices_button.click()
+        self.assertFalse(window._connection_header.isHidden())
+
+    def test_graph_checkboxes_choose_which_plots_show(self):
+        """A row of checkboxes selects the plots; the packet counters line is gone."""
+        page = self.screen()
+        page.show_page('graphs')
+        plots = (page.plots[0], page.plots[1], page.imu_plot)
+        hidden = lambda: [plot.isHidden() for plot in plots]
+        self.assertEqual([box.text() for box in page.graph_checks], ['Microfone', 'sEMG', 'IMU'])
+        self.assertEqual([box.isChecked() for box in page.graph_checks], [True, True, True])
+        self.assertEqual(hidden(), [False, False, False])
+        page.graph_checks[1].click()
+        self.assertEqual(hidden(), [False, True, False])
+        page.show_page('record')
+        page.show_page('graphs')
+        page._refresh()
+        self.assertEqual(hidden(), [False, True, False])
+        page.graph_checks[0].click()
+        page.graph_checks[2].click()
+        self.assertEqual(hidden(), [True, True, True])
+        page.graph_checks[1].click()
+        self.assertEqual(hidden(), [True, False, True])
+        # The second sEMG channel is not part of the differential L - R profile.
+        self.assertTrue(page.plots[2].isHidden())
+        texts = [label.text() for label in page.graphs_page.findChildren(QLabel)]
+        self.assertEqual([text for text in texts if text.startswith(('Recebidos', 'RX '))], [])
 
     def test_shell_navigation_guards_and_optional_preview(self):
         """Open ORC in the existing stack and keep DSP navigation independent."""

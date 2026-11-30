@@ -1,5 +1,112 @@
 # Registro de intervenções de IA
 
+## 2026-11-30: gráficos selecionáveis e remoção da linha de contadores
+
+**Objetivo.** Pedido do usuário: tirar a linha de contadores de **RECORD →
+Gráficos** e escolher os gráficos exibidos por caixinhas de seleção em linha.
+
+**Código.** `presentation/orc_screen.py`; teste novo em `tests/test_orc.py`.
+
+| Item | Antes | Depois | Motivo |
+|---|---|---|---|
+| Linha Recebidos, Perdidos, Inválidos, Bitrate (kbit/s), Recording (s), Unsaved, gaps | visível | removida | Pedido do usuário |
+| Seleção de gráficos | sem seleção | `Mostrar:` Microfone, sEMG, IMU, marcadas, sem persistência | Pedido do usuário |
+| Aviso de fluxo parado (página Status) | `Check DK RTT and Invalid count.` | `Check DK RTT.` | O contador citado deixou de existir na tela |
+
+A seleção só oculta o desenho; aquisição e gravação não mudam. O segundo canal
+sEMG continua oculto.
+
+**Bibliotecas.** PySide6 6.11.1 (faixa declarada >=6.8,<7). Sem dependência nova.
+
+**Impacto entre projetos.** Nenhum em firmware ou gateway.
+
+**Verificações (Windows, offscreen).** O teste novo falhou antes da mudança e
+passou depois; `unittest discover -s tests`: 195 testes, OK; `compileall -q src
+tests` e `git diff --check`: código 0. Capturas offscreen conferidas.
+
+**Limitações.** Pacotes perdidos/inválidos, tempo de gravação, `Unsaved` e
+lacunas truncadas não aparecem mais em nenhuma tela. Sem teste com hardware nem
+com o app em tela real.
+
+## 2026-11-30: aba de gráficos sem cabeçalho, título e resumo
+
+**Objetivo.** Pedido do usuário: tirar de **RECORD → Gráficos** a barra do topo,
+o título da página e a linha de resumo do perfil.
+
+**Código.** `presentation/main_window.py` (`_select_navigation`) e
+`presentation/orc_screen.py` (`show_page`). Teste novo em `tests/test_orc.py`.
+Nenhuma função foi removida; os três itens continuam nas outras páginas.
+
+| Item em Gráficos | Antes | Depois | Motivo |
+|---|---|---|---|
+| Cabeçalho (slider de modo e `Device Connection`) | visível | oculto | Pedido do usuário |
+| Título `RECORD · Gráficos` | visível | oculto | Pedido do usuário |
+| Linha de resumo (modo, taxas e bits) | visível | oculta | Pedido do usuário |
+
+**Bibliotecas.** PySide6 6.11.1 (faixa declarada >=6.8,<7). Sem dependência nova.
+
+**Impacto entre projetos.** Nenhum em firmware ou gateway.
+
+**Verificações (Windows, offscreen).** O teste novo falhou antes da mudança e
+passou depois; `unittest discover -s tests`: 194 testes, OK; `compileall -q src
+tests` e `git diff --check`: código 0. Captura offscreen da página conferida.
+
+**Limitações.** Em Gráficos não dá para trocar de modo nem ver o estado da
+conexão no cabeçalho. Sem teste com hardware nem com o app em tela real.
+
+## 2026-11-27: sEMG e IMU vazios nas gravações ECO (investigação)
+
+**Objetivo.** Descobrir por que as gravações de 05/11/2026 só têm microfone.
+Somente leitura: nenhum código, parâmetro ou firmware alterado.
+
+**Evidências.** As três gravações ECO em `Documents` (11:08 a 11:24) têm zero
+amostras válidas de sEMG e IMU. Pacotes ECO sintéticos passados por
+`decode_orc_packet`, `OrcCapture` e `save_mat` atuais preservam 100% dos dois
+sensores quando as flags estão presentes. Em `C:\orc-firmware`, o pacote só
+leva essas flags se o SAADC entregar blocos e o BMI270 tiver leitura válida.
+
+**Conclusão e limites.** Provável origem no aparelho (firmware ou hardware); a
+causa não foi determinada. Não se sabe qual firmware nem qual versão do app
+geraram as gravações. Sem build, flash, Bluetooth ou teste de hardware. Pendente:
+ler o log RTT de inicialização e fazer nova gravação curta.
+
+## 2026-11-26: som robótico e redesenho no play
+
+**Objetivo.** Corrigir o áudio robótico relatado pelo usuário e o risco de
+engasgo no play do Dashboard.
+
+**Causas medidas** (gravação do usuário, ECO, 2000 Hz, 8 bits, sem tocar som):
+o `PcmEncoder` repetia amostras (retenção de ordem zero), pondo 12,2% da energia
+acima de 1 kHz; a linha do tempo redesenhava os sinais a cada tick, em 47 ms
+(720 px) e 85 ms (1600 px) offscreen.
+
+**Código (`presentation/`).**
+
+| Item | Antes | Depois |
+|---|---|---|
+| Conversão de taxa | repetição da amostra | sinc janelada, 32 coeficientes, corte 0,95 de Nyquist, Kaiser 6 |
+| Atraso da conversão | 0 | 16 amostras da origem (8 ms a 2000 Hz) |
+| Energia acima de 1 kHz na gravação | 12,2% | 0,0% |
+| Redesenho com o cursor (720 / 1600 px) | 46,5 / 84,8 ms | 1,2 / 2,3 ms |
+
+Afeta o Play e o Listen ao vivo. Os últimos 16 amostras de uma reprodução não
+saem do filtro. `TimelineWidget` guarda um `QPixmap` e o refaz quando muda
+tamanho, zoom, seleção, rótulos, classes ou gravação.
+
+**Testes.** Os testes de formato e saturação em `test_orc.py` e
+`test_orc_audio.py` exigiam a repetição de amostras; passaram a usar um nível
+constante após o atraso. Novos: ausência de agudos falsos e cursor sem redesenho.
+
+**Bibliotecas.** numpy 2.4.6, já presente, agora importado no processo de áudio.
+Sem impacto em firmware ou gateway; sincronização com
+`C:\tiresias-workstation-main` não feita.
+
+**Verificações.** `compileall` e `git diff --check` com código 0; 193 testes
+offscreen OK. Importar o backend levou cerca de 0,5 s (limite de abertura: 5 s).
+
+**Limitações.** Som não ouvido em saída real; Listen não testado com hardware.
+A banda continua limitada pela gravação (1 kHz em ECO). Nada commitado.
+
 ## 2026-11-26: play do microfone e barra de rolagem no Dashboard
 
 **Objetivo.** Pedido do usuário: botão de play com o som do microfone, cursor de

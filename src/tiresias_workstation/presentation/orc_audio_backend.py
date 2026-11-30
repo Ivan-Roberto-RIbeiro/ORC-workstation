@@ -4,16 +4,24 @@ import math
 import struct
 import time
 
+import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from tiresias_workstation.domain.orc import MIC_RATE_HZ
+
+# Interpolation filter: source samples used on each side of an output frame. The
+# delay equals this count (8 ms at 2000 Hz, 4 ms at 4000 Hz).
+HALF_TAPS = 16
+# Passband edge as a fraction of the source Nyquist frequency.
+CUTOFF = 0.95
+KAISER_BETA = 6.0
 
 
 class PcmEncoder:
     """Convert signed PCM8 to a device format without drift between packets."""
 
     def __init__(self, rate: int, channels: int, sample_format: str = "Int16", *, source_rate: int = MIC_RATE_HZ) -> None:
-        """Configure zero-order-hold conversion, including 44.1 kHz outputs.
+        """Configure band-limited conversion, including 44.1 kHz outputs.
 
         Args:
             rate: Output frames per second, at least the source rate.
@@ -31,37 +39,61 @@ class PcmEncoder:
             raise ValueError("Unsupported playback sample format.")
         self.source_rate = source_rate
         self.rate, self.channels, self.sample_format = rate, channels, sample_format
-        self._pack = struct.Struct("<" + formats[sample_format])
-        self.frame_bytes = self._pack.size * channels
-        self._phase = 0
+        self.frame_bytes = struct.calcsize("<" + formats[sample_format]) * channels
+        # Output frame m sits at source position m * source_rate / rate. Only
+        # rate / gcd distinct fractions occur, so their filters are tabulated.
+        self._step = math.gcd(rate, source_rate)
+        fractions = np.arange(rate // self._step) / (rate // self._step)
+        offsets = fractions[:, None] + np.arange(HALF_TAPS - 1, -HALF_TAPS - 1, -1)[None, :]
+        window = np.i0(KAISER_BETA * np.sqrt(np.clip(1.0 - (offsets / HALF_TAPS) ** 2, 0.0, 1.0)))
+        taps = np.sinc(CUTOFF * offsets) * window
+        # Unity gain at 0 Hz, so a held level is reproduced exactly.
+        self._taps = taps / taps.sum(axis=1, keepdims=True)
+        self._history = np.zeros(2 * HALF_TAPS)
+        self._received = self._produced = 0
 
     def encode(self, samples: tuple[int, ...], gain: float = 1.0) -> bytes:
-        """Convert a chunk while preserving fractional-rate phase across calls.
+        """Convert a chunk, interpolating continuously across calls.
 
         Args:
             samples: Signed PCM8 microphone values.
             gain: Local monitoring multiplier; clipped to the output PCM range.
 
         Returns:
-            Interleaved device PCM bytes. This does not modify recorded data.
+            Interleaved device PCM bytes, delayed by ``HALF_TAPS`` source samples.
+            This does not modify recorded data.
         """
         if not math.isfinite(gain) or not 0 < gain <= 16:
             raise ValueError("Listen gain must be greater than zero and at most 16.")
-        output = bytearray()
-        for sample in samples:
-            value = max(-1.0, min(1.0, sample * gain / 128.0))
-            if self.sample_format == "Float":
-                encoded = self._pack.pack(value)
-            elif self.sample_format == "Int16":
-                encoded = self._pack.pack(max(-32768, min(32767, round(value * 32768))))
-            elif self.sample_format == "Int32":
-                encoded = self._pack.pack(max(-2147483648, min(2147483647, round(value * 2147483648))))
-            else:
-                encoded = self._pack.pack(max(0, min(255, round(value * 128) + 128)))
-            self._phase += self.rate
-            frames, self._phase = divmod(self._phase, self.source_rate)
-            output.extend(encoded * (frames * self.channels))
-        return bytes(output)
+        if not len(samples):
+            return b""
+        signal = np.concatenate([self._history, np.asarray(samples, dtype=np.float64)])
+        # Source index of signal[0], counted from the first sample ever received.
+        first = self._received - len(self._history)
+        self._received += len(samples)
+        # Integer positions keep the result independent of how input is chunked.
+        end = self._received * self.rate // self.source_rate
+        position = np.arange(self._produced, end, dtype=np.int64) * self.source_rate
+        self._produced = end
+        base, remainder = np.divmod(position, self.rate)
+        start = base - 2 * HALF_TAPS + 1 - first
+        window = signal[start[:, None] + np.arange(2 * HALF_TAPS)[None, :]]
+        values = (window * self._taps[remainder // self._step]).sum(axis=1)
+        self._history = signal[-len(self._history):]
+        values = np.clip(values * gain / 128.0, -1.0, 1.0)
+        return self._pack_frames(values)
+
+    def _pack_frames(self, values: np.ndarray) -> bytes:
+        """Convert mono values in -1..1 to interleaved frames of the device format."""
+        if self.sample_format == "Float":
+            encoded = values.astype("<f4")
+        elif self.sample_format == "Int16":
+            encoded = np.clip(np.rint(values * 32768), -32768, 32767).astype("<i2")
+        elif self.sample_format == "Int32":
+            encoded = np.clip(np.rint(values * 2147483648), -2147483648, 2147483647).astype("<i4")
+        else:
+            encoded = np.clip(np.rint(values * 128) + 128, 0, 255).astype("u1")
+        return np.repeat(encoded, self.channels).tobytes()
 
 
 def playback_bytes(samples: tuple[int, ...], rate: int, channels: int) -> bytes:
