@@ -50,7 +50,11 @@ def _enable_file_log() -> None:
 
 
 class _VideoFrameCanvas(QWidget):
-    """Render QImage frames received from QVideoSink without creating a native HWND."""
+    """Render QImage frames received from QVideoSink without creating a native HWND.
+
+    Frames are displayed mirrored horizontally (live preview and Dashboard playback);
+    the frames themselves and the recorded files are not modified.
+    """
 
     FRAME_INTERVAL_S = 1.0 / 15.0
     MAX_FRAME_WIDTH = 640
@@ -109,6 +113,10 @@ class _VideoFrameCanvas(QWidget):
             )
             x = (self.width() - scaled.width()) * 0.5
             y = (self.height() - scaled.height()) * 0.5
+            # Selfie view: flip at paint time only, so the recorded .mp4 keeps the camera orientation
+            # and no extra frame copy is made. The canvas is centered, so flipping about it keeps x.
+            painter.translate(self.width(), 0)
+            painter.scale(-1.0, 1.0)
             painter.drawImage(QRectF(x, y, scaled.width(), scaled.height()), scaled)
         else:
             painter.setPen(QColor("#a1a1aa"))

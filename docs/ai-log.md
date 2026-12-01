@@ -1,5 +1,32 @@
 # Registro de intervenções de IA
 
+## 2026-12-01: Webcam exibida espelhada
+
+**Objetivo.** Pedido do usuário: espelhar a câmera sem adicionar fragilidade nem
+atraso.
+
+| Arquivo | Alteração |
+|---|---|
+| `src/tiresias_workstation/presentation/orc_webcam.py` | `_VideoFrameCanvas.paintEvent` inverte o `QPainter` na horizontal ao desenhar o quadro |
+| `tests/test_orc_webcam.py` | Novo: o quadro aparece invertido e a imagem de origem não muda |
+| `docs/orc.md` | Descrição da exibição espelhada |
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Orientação no preview e na reprodução do Dashboard | direta | espelhada na horizontal | Visão de "selfie" |
+| Orientação do `.mp4` gravado | direta | direta (sem mudança) | Não processar quadros na gravação |
+
+Vale também para vídeos vinculados à mão no Dashboard, pois usam o mesmo
+componente. Limites de 15 quadros/s e 640 px de largura mantidos; sem cópia extra
+do quadro. **Bibliotecas.** Sem dependências novas; PySide6 >=6.8,<7 (faixa
+declarada), 6.11.1 no `.venv`. **Impacto entre projetos.** Nenhum em firmware ou
+gateway.
+
+**Verificações.** O teste novo falhou antes da alteração (cores nas posições
+originais) e passou depois. O resultado da suíte completa foi informado ao usuário
+na entrega. **Limitações.** Não testado com câmera real; tempo de desenho não
+medido.
+
 ## 2026-12-01: IMU com eixos misturados e botão Zerar IMU
 
 **Objetivo.** Usuário relatou dados da IMU "embananados" (linhas saltando no
