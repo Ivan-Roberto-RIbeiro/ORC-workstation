@@ -1,5 +1,51 @@
 # Registro de intervenções de IA
 
+## 2026-12-01: Rótulos, campos decimais e entradas do Dashboard
+
+**Objetivo.** Corrigir os itens 4 (rótulos), 7 (idioma pt_BR) e 8 (metadados do
+Dashboard ao vivo, cabeçalho `.h`, `.mat` com taxa absurda) do relatório
+`docs/test-campaign-2026-12-01.md`.
+
+| Arquivo | Alteração |
+|---|---|
+| `application/orc_ml_analyzer.py` | `read_segment_labels` (estrito), `quarantine_segment_labels`, `load_segment_labels` vira leitura tolerante; `_bounded_metadata` valida taxas e bits do `.mat`; `.h` com escape de nomes, comentários seguros e `float32` exato |
+| `presentation/orc_analysis_screen.py` | Sidecar validado antes de trocar o estado; seleção única de rótulo (`_selected_label`); botões Remover e Trocar classe só com rótulo selecionado; provedor ao vivo aceita quinto item |
+| `presentation/orc_analysis_widgets.py` | `OrcTimeline.active_segment()` |
+| `presentation/main_window.py` | `_live_orc_snapshot` usa formato dos pacotes recebidos e devolve opções |
+| `presentation/numeric_input.py` | Novo `LenientDoubleSpinBox` (ponto ou vírgula) |
+| `presentation/orc_screen.py`, `orc_analysis_screen.py`, `fitting_library_screen.py` | Usam `LenientDoubleSpinBox` |
+| `tests/test_orc_labels_and_inputs.py` | Novo, 28 testes |
+| `docs/orc.md` | Comportamento descrito |
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Sidecar `.labels.json` ilegível | lido como vazio e sobrescrito no autosave | movido para `.invalid-<data>`, aviso ao usuário | Perda de rótulos (8 viravam 1) |
+| Sidecar válido com 0 rótulos | ignorado (rótulos do `.mat` voltavam) | vale e substitui | Rótulos apagados ressuscitavam |
+| Alvo de Remover e Trocar classe | linha atual da tabela (persistia) | rótulo selecionado; botões desabilitados sem seleção | 3 cliques apagavam 3 rótulos |
+| Bits e taxas da sessão ao vivo | 8 bit mic, 12 bit sEMG, taxa do estado do link | valores dos pacotes recebidos | UART 16 bit mostrava 8 bit; taxa errada após desconectar |
+| Taxa de amostragem aceita no `.mat` | qualquer inteiro | 1 a 100000 Hz | Taxa 2^30 travava o app |
+| Bits aceitos no `.mat` | qualquer inteiro | 1 a 32 | `OverflowError` no Play |
+| Números no `.h` | `%.6f` (desvio 1,16e-7 virava `0.000000f`) | `float32` mais curto que reproduz o valor | Divisão por zero no firmware |
+| Campos decimais em pt_BR | `0.5` lido como 5 | `0.5` e `0,5` valem 0,5; exibe ponto | Ganho de escuta até 10x errado |
+
+**Bibliotecas.** Sem dependência nova (`math`, `datetime`, NumPy, SciPy e
+PySide6 já presentes; PySide6 6.11.1 no `.venv`). **Impacto entre projetos.**
+Nenhum em firmware e gateway. O `.h` exportado muda de formato numérico (mesmos
+valores, mais precisão); o código C do firmware não foi alterado nem recompilado.
+
+**Verificações (Windows, offscreen).** `compileall` OK; `unittest discover -s
+tests`: 270 testes OK (28 novos) em 157 s; `git diff --check` OK. O `.h` com nomes hostis foi
+compilado com `arm-zephyr-eabi-gcc -std=c99 -fsyntax-only` (só sintaxe; antes
+falhava). Os testes novos foram escritos antes das mudanças, mas não foram
+executados contra o código antigo, então não provei que cada um falhava antes.
+
+**Limitações e pendências.** Sem diálogos nativos nem hardware. Não corrigido:
+rótulos da sessão ao vivo ainda somem ao sair do Dashboard (o aviso na tela
+descreve isso); rótulos e `.mp4` de uma gravação antiga reaparecem se uma nova
+gravação receber o mesmo nome; limite de 100000 Hz é uma escolha minha, bem acima
+dos 4000 Hz dos perfis atuais; o campo de decimal agora exibe ponto também em
+pt_BR; paridade numérica do `.h` com o classificador em Python não testada.
+
 ## 2026-12-01: Ciclo de vida do vídeo e escrita atômica
 
 **Objetivo.** Corrigir os dois primeiros achados da campanha de testes

@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 
@@ -393,6 +395,42 @@ def build_analysis_dataset(
     )
 
 
+MIN_RATE_HZ = 1
+MAX_RATE_HZ = 100_000
+MIN_BITS = 1
+MAX_BITS = 32
+
+
+def _bounded_metadata(mat: dict, key: str, default: int, low: int, high: int) -> int:
+    """Read one integer metadata field of a ``.mat`` file and check its range.
+
+    Rates and bit depths come from a file that may be damaged or hand-edited.
+    Envelope and playback cost grow with the rate, and a bit depth of tens of
+    thousands overflows the audio conversion, so out-of-range values are refused
+    before any signal processing starts.
+
+    Args:
+        mat: Variables returned by ``scipy.io.loadmat`` with ``squeeze_me=True``.
+        key: Variable name, for example ``"mic_rate_hz"``.
+        default: Value used when the variable is absent.
+        low: Smallest accepted value, inclusive.
+        high: Largest accepted value, inclusive.
+
+    Returns:
+        The value as an integer.
+
+    Raises:
+        ValueError: If the value is not a finite number inside ``[low, high]``.
+    """
+    try:
+        value = float(np.asarray(mat.get(key, default), dtype=np.float64).reshape(-1)[0])
+    except (TypeError, ValueError, IndexError):
+        raise ValueError(f"O arquivo tem um valor inválido em '{key}'.") from None
+    if not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f"O arquivo tem '{key}' fora da faixa aceita ({low} a {high}): {value:g}.")
+    return int(value)
+
+
 def load_mat_dataset(path: Path) -> OrcAnalysisDataset:
     """Load an ORC synchronized ``.mat`` file into an :class:`OrcAnalysisDataset`.
 
@@ -404,17 +442,18 @@ def load_mat_dataset(path: Path) -> OrcAnalysisDataset:
         Populated dataset with envelopes and any stored or auto-detected segments.
 
     Raises:
-        ValueError: If the ``.mat`` file does not contain recognizable ORC series.
+        ValueError: If the ``.mat`` file does not contain recognizable ORC series, or
+            a sample rate (1 to 100000 Hz) or bit depth (1 to 32) is outside its range.
     """
     from scipy.io import loadmat
 
     mat = loadmat(str(path), squeeze_me=True)
     profile = str(mat.get("profile", "ECO"))
-    mic_rate = int(mat.get("mic_rate_hz", MIC_RATE_HZ))
-    semg_rate = int(mat.get("semg_rate_hz", SEMG_RATE_HZ))
-    imu_rate = int(mat.get("imu_rate_hz", IMU_RATE_HZ))
-    mic_bits = int(mat.get("mic_bits", 8))
-    semg_bits = int(mat.get("semg_bits", 12))
+    mic_rate = _bounded_metadata(mat, "mic_rate_hz", MIC_RATE_HZ, MIN_RATE_HZ, MAX_RATE_HZ)
+    semg_rate = _bounded_metadata(mat, "semg_rate_hz", SEMG_RATE_HZ, MIN_RATE_HZ, MAX_RATE_HZ)
+    imu_rate = _bounded_metadata(mat, "imu_rate_hz", IMU_RATE_HZ, MIN_RATE_HZ, MAX_RATE_HZ)
+    mic_bits = _bounded_metadata(mat, "mic_bits", 8, MIN_BITS, MAX_BITS)
+    semg_bits = _bounded_metadata(mat, "semg_bits", 12, MIN_BITS, MAX_BITS)
 
     mic_arr = None
     for key in ("mic_pcm16", "mic_pcm12", "mic_pcm8", "mic"):
@@ -465,7 +504,7 @@ def load_mat_dataset(path: Path) -> OrcAnalysisDataset:
         for idx in range(min(len(bounds), len(raw_labels))):
             s_val, e_val = float(bounds[idx, 0]), float(bounds[idx, 1])
             lbl = str(raw_labels[idx]).strip()
-            if e_val > s_val and lbl:
+            if math.isfinite(s_val) and math.isfinite(e_val) and e_val > s_val and lbl:
                 segments.append(OrcLabeledSegment(s_val, e_val, lbl, source="mat"))
 
     dataset = build_analysis_dataset(
@@ -931,26 +970,76 @@ def export_ml_mat(
         savemat(output, payload, do_compression=True)
 
 
+def _c_float(value) -> str:
+    """Format one number as a C ``float`` literal that reads back as the same float32.
+
+    ``str`` of a NumPy ``float32`` is the shortest text that round-trips, so a
+    spread of 1.16e-7 stays ``1.16e-07f`` instead of becoming ``0.000000f``,
+    which the firmware would then divide by.
+
+    Raises:
+        ValueError: If the value is not finite, or overflows ``float32``.
+    """
+    number = np.float32(float(value))
+    if not math.isfinite(float(number)) or not math.isfinite(float(value)):
+        raise ValueError("O modelo tem valores não finitos e não pode ser exportado para C.")
+    text = str(number)
+    if "." not in text and "e" not in text:
+        text += ".0"
+    return text + "f"
+
+
+def _c_string_body(text: str) -> str:
+    """Escape ``text`` for use between the quotes of a C string literal.
+
+    Control characters use three-digit octal escapes because a hexadecimal escape
+    would absorb a following hex digit. ``?`` is escaped to avoid trigraphs.
+    """
+    escaped = []
+    for char in str(text):
+        if char in '\\"?':
+            escaped.append("\\" + char)
+        elif char == "\n":
+            escaped.append("\\n")
+        elif ord(char) < 32 or ord(char) == 127:
+            escaped.append(f"\\{ord(char):03o}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
+def _c_comment(text: str) -> str:
+    """Return ``text`` on one line that cannot open or close a C comment."""
+    flat = " ".join(str(text).split())
+    return flat.replace("*/", "* /").replace("/*", "/ *")
+
+
 def export_ml_c_header(path: Path, report: OrcMLReport) -> None:
     """Generate a standalone ANSI C header (``.h``) for embedded classification on the nRF5340.
 
     Exports the Z-score normalization vectors, class centroids, and a zero-allocation
     ``orc_ml_predict_class()`` function suitable for Cortex-M33F firmware.
 
+    Class names are escaped and numbers keep full float32 precision. Nothing is
+    written if a value is not finite.
+
     Args:
         path: Destination ``.h`` file path.
         report: Trained :class:`OrcMLReport`.
+
+    Raises:
+        ValueError: If the model contains NaN or infinite values.
     """
     n_feat = len(FEATURE_SPECS)
     n_cls = len(report.class_names)
 
     def _fmt_arr(vals) -> str:
-        return ", ".join(f"{float(v):.6f}f" for v in vals)
+        return ", ".join(_c_float(v) for v in vals)
 
     lines = [
         "/*",
         " * Auto-generated by ORC Workstation — Embedded Machine Learning Model",
-        f" * Classifier: {report.classifier_name}",
+        f" * Classifier: {_c_comment(report.classifier_name)}",
         f" * Leave-one-out accuracy of the chosen classifier: {report.accuracy_percent:.1f}%",
         " * Embedded inference below always uses the nearest class centroid in Z-score space.",
         " * Target: Nordic nRF5340 Application Core (Arm Cortex-M33F)",
@@ -971,7 +1060,7 @@ def export_ml_c_header(path: Path, report: OrcMLReport) -> None:
     lines.append("")
     lines.append("static const char* const orc_ml_class_names[ORC_ML_NUM_CLASSES] = {")
     for name in report.class_names:
-        lines.append(f'    "{name}",')
+        lines.append(f'    "{_c_string_body(name)}",')
     lines.append("};")
     lines.append("")
     lines.append(f"static const float orc_ml_feature_mean[ORC_ML_NUM_FEATURES] = {{ {_fmt_arr(report.feature_means)} }};")
@@ -979,7 +1068,7 @@ def export_ml_c_header(path: Path, report: OrcMLReport) -> None:
     lines.append("")
     lines.append("static const float orc_ml_class_centroids[ORC_ML_NUM_CLASSES][ORC_ML_NUM_FEATURES] = {")
     for c_idx, name in enumerate(report.class_names):
-        lines.append(f"    /* Classe {c_idx}: {name} */")
+        lines.append(f"    /* Classe {c_idx}: {_c_comment(name)} */")
         lines.append(f"    {{ {_fmt_arr(report.class_centroids[c_idx])} }},")
     lines.append("};")
     lines.append("")
@@ -1043,30 +1132,105 @@ def save_segment_labels(path: Path, segments: list[OrcLabeledSegment], classes: 
     os.replace(temporary, path)
 
 
-def load_segment_labels(path: Path) -> tuple[list[OrcLabeledSegment], dict[str, str]]:
-    """Read a sidecar written by :func:`save_segment_labels`, ignoring malformed entries.
+def read_segment_labels(path: Path) -> tuple[list[OrcLabeledSegment], dict[str, str]] | None:
+    """Read a sidecar written by :func:`save_segment_labels`, refusing anything doubtful.
+
+    Unlike :func:`load_segment_labels` this never turns a damaged file into an
+    empty one: the caller would then save over it and lose the labeling work.
 
     Args:
         path: Source ``*.labels.json`` file.
 
     Returns:
-        Tuple ``(segments, classes)``. Missing or unreadable files yield empty results.
+        ``None`` if the file does not exist. Otherwise ``(segments, classes)``,
+        where an empty ``segments`` list means the user really has no labels.
+
+    Raises:
+        ValueError: If the file cannot be read or is not a valid sidecar (bad
+            JSON, wrong structure, non-numeric or non-finite times, ``end <= start``
+            or a blank label). The message says what is wrong.
+    """
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise ValueError(f"não foi possível ler o arquivo ({error})") from error
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"o conteúdo não é um JSON válido ({error})") from error
+    if not isinstance(data, dict):
+        raise ValueError("a raiz do arquivo deve ser um objeto JSON")
+    raw_classes = data.get("classes", {})
+    if not isinstance(raw_classes, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_classes.items()):
+        raise ValueError("'classes' deve mapear nomes de classe para cores em texto")
+    raw_segments = data.get("segments", [])
+    if not isinstance(raw_segments, list):
+        raise ValueError("'segments' deve ser uma lista")
+    segments: list[OrcLabeledSegment] = []
+    for position, item in enumerate(raw_segments, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"o rótulo {position} não é um objeto")
+        try:
+            start, end = float(item["start_s"]), float(item["end_s"])
+            label = str(item["label"]).strip()
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"o rótulo {position} tem campos ausentes ou inválidos") from None
+        if not (math.isfinite(start) and math.isfinite(end)) or end <= start or not label:
+            raise ValueError(f"o rótulo {position} tem tempos inválidos ou nome vazio")
+        segments.append(OrcLabeledSegment(start, end, label, source="manual"))
+    segments.sort(key=lambda seg: (seg.start_s, seg.end_s))
+    return segments, dict(raw_classes)
+
+
+def quarantine_segment_labels(path: Path) -> Path:
+    """Move an invalid sidecar aside so a later autosave cannot overwrite it.
+
+    Args:
+        path: The ``*.labels.json`` file that :func:`read_segment_labels` rejected.
+
+    Returns:
+        New path, the old name followed by ``.invalid-<date>-<time>``; a counter is
+        added if that name is taken.
+
+    Raises:
+        OSError: If the file cannot be renamed.
+    """
+    path = Path(path)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    attempt = 0
+    while True:
+        suffix = f".invalid-{stamp}" + (f"-{attempt}" if attempt else "")
+        target = path.with_name(path.name + suffix)
+        if not target.exists():
+            # rename (not replace) refuses an existing name on Windows, which keeps
+            # an earlier quarantined copy safe even if two loads race.
+            try:
+                os.rename(path, target)
+                return target
+            except FileExistsError:
+                pass
+        attempt += 1
+
+
+def load_segment_labels(path: Path) -> tuple[list[OrcLabeledSegment], dict[str, str]]:
+    """Read a sidecar leniently: a missing or invalid file yields empty results.
+
+    Kept for callers that only want a best-effort read. Code that later saves
+    labels must use :func:`read_segment_labels` so damage is reported.
+
+    Args:
+        path: Source ``*.labels.json`` file.
+
+    Returns:
+        Tuple ``(segments, classes)``; both empty if the file is missing or invalid.
     """
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        result = read_segment_labels(path)
+    except ValueError:
         return [], {}
-    if not isinstance(data, dict):
-        return [], {}
-    classes = {str(k): str(v) for k, v in dict(data.get("classes", {})).items()}
-    segments: list[OrcLabeledSegment] = []
-    for item in data.get("segments", []):
-        try:
-            start, end, label = float(item["start_s"]), float(item["end_s"]), str(item["label"]).strip()
-        except (KeyError, TypeError, ValueError):
-            continue
-        if end > start and label:
-            segments.append(OrcLabeledSegment(start, end, label, source="manual"))
-    segments.sort(key=lambda seg: (seg.start_s, seg.end_s))
-    return segments, classes
+    return result if result is not None else ([], {})
 

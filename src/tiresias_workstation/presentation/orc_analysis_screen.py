@@ -18,7 +18,6 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QSignalBlocker, Qt, Slot
 from PySide6.QtWidgets import (
     QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -53,11 +52,13 @@ from tiresias_workstation.application.orc_ml_analyzer import (
     extract_dataset_features,
     labels_path_for,
     load_mat_dataset,
-    load_segment_labels,
+    quarantine_segment_labels,
+    read_segment_labels,
     save_segment_labels,
     train_and_evaluate_ml,
 )
 from tiresias_workstation.domain.orc import OrcSnapshot
+from tiresias_workstation.presentation.numeric_input import LenientDoubleSpinBox
 from tiresias_workstation.presentation.orc_analysis_widgets import (
     MIN_SEGMENT_S,
     ClassEditorDialog,
@@ -131,7 +132,7 @@ class OrcAnalysisScreen(QWidget):
 
     def __init__(
         self,
-        snapshot_provider: Callable[[], tuple[OrcSnapshot, int, int, str]] | None = None,
+        snapshot_provider: Callable[[], tuple] | None = None,
         video_provider: Callable[[], Path | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -139,7 +140,10 @@ class OrcAnalysisScreen(QWidget):
 
         Args:
             snapshot_provider: Optional callable returning
-                ``(snapshot, mic_rate_hz, semg_rate_hz, profile_name)`` for the live session.
+                ``(snapshot, mic_rate_hz, semg_rate_hz, profile_name)`` for the live session,
+                optionally followed by a fifth item: a dict that may hold ``mic_bits``,
+                ``semg_bits`` and ``imu_rate_hz`` as captured. Without it the dataset
+                assumes 8-bit microphone, 12-bit sEMG and the default IMU rate.
             video_provider: Optional callable returning the latest recorded ``.mp4``.
             parent: Qt lifetime owner.
         """
@@ -154,6 +158,8 @@ class OrcAnalysisScreen(QWidget):
         self._report: OrcMLReport | None = None
         self._ml_message = "Abra uma gravação e rotule janelas."
         self._syncing = False
+        # Index in dataset.segments of the label Remove and Relabel act on; -1 means none.
+        self._selected_label = -1
         self.playback = OrcPlayback(self)
         self._build_ui()
         self.playback.position_changed.connect(self.timeline.set_cursor)
@@ -223,7 +229,7 @@ class OrcAnalysisScreen(QWidget):
         self.play_button.setObjectName("scanButton")
         self.play_button.setToolTip(
             "Ouvir o microfone: toca o trecho selecionado ou a gravação a partir do cursor")
-        self.gain_spin = QDoubleSpinBox()
+        self.gain_spin = LenientDoubleSpinBox()
         self.gain_spin.setRange(1.0, 16.0)
         self.gain_spin.setDecimals(0)
         self.gain_spin.setPrefix("Vol. ")
@@ -331,7 +337,9 @@ class OrcAnalysisScreen(QWidget):
         self.edit_classes_button.clicked.connect(self._edit_classes)
         self.add_label_button.clicked.connect(self._add_label)
         self.relabel_button.clicked.connect(self._relabel_selected)
-        self.delete_label_button.clicked.connect(lambda: self._remove_label(self.feature_table.currentRow()))
+        self.delete_label_button.clicked.connect(lambda: self._remove_label(self._selected_label))
+        self.relabel_button.setEnabled(False)
+        self.delete_label_button.setEnabled(False)
         return row
 
     def _build_ml_tab(self) -> QWidget:
@@ -452,16 +460,38 @@ class OrcAnalysisScreen(QWidget):
     # ---------------------------------------------------------------- data
 
     def _apply_dataset(self, dataset: OrcAnalysisDataset, source: Path | None) -> None:
-        """Bind a dataset, merge its saved labels and refresh every widget."""
+        """Bind a dataset, merge its saved labels and refresh every widget.
+
+        The sidecar is read and checked before any screen state changes, so a bad
+        file can never leave the old and the new recording mixed. A sidecar that
+        exists replaces the labels stored in the ``.mat``, even if it holds none:
+        that is how labels the user deleted stay deleted. An unreadable sidecar
+        is moved aside, not overwritten, and the user is told.
+        """
+        labels = None
+        problem = ""
+        if source is not None:
+            sidecar = labels_path_for(source)
+            try:
+                labels = read_segment_labels(sidecar)
+            except ValueError as error:
+                try:
+                    kept = quarantine_segment_labels(sidecar)
+                    problem = (f"O arquivo de rótulos de '{source.name}' não pôde ser usado: {error}.\n\n"
+                               f"Ele foi guardado como '{kept.name}' e nada foi apagado.")
+                except OSError as move_error:
+                    problem = (f"O arquivo de rótulos de '{source.name}' não pôde ser usado: {error}.\n\n"
+                               f"Também não foi possível guardá-lo ({move_error}); novos rótulos podem "
+                               "substituí-lo. Faça uma cópia dele agora.")
         self.playback.stop()
         self._dataset = dataset
         self._source_path = source
-        if source is not None:
-            segments, classes = load_segment_labels(labels_path_for(source))
-            if segments:
-                dataset.segments = segments
+        if labels is not None:
+            segments, classes = labels
+            dataset.segments = segments
             for name, color in classes.items():
                 self._classes.setdefault(name, color)
+        self._set_selected_label(-1)
         self._ensure_segment_classes()
         self._save_classes()
         self._refresh_classes_ui()
@@ -475,6 +505,20 @@ class OrcAnalysisScreen(QWidget):
         self.dataset_info_label.setToolTip(summary)
         self._recompute()
         self._show_metrics(None)
+        if problem:
+            QMessageBox.warning(self, "Rótulos não carregados", problem)
+
+    def _set_selected_label(self, index: int) -> None:
+        """Remember which label Remove and Relabel act on, and enable them only for a real one.
+
+        Args:
+            index: Position in ``dataset.segments``, or ``-1`` for no selection.
+        """
+        count = len(self._dataset.segments) if self._dataset is not None else 0
+        self._selected_label = index if 0 <= index < count else -1
+        enabled = self._selected_label >= 0
+        self.relabel_button.setEnabled(enabled)
+        self.delete_label_button.setEnabled(enabled)
 
     def _recompute(self) -> None:
         """Re-extract features, retrain the classifier and refresh table, PCA and exports."""
@@ -501,8 +545,7 @@ class OrcAnalysisScreen(QWidget):
         has_data = ds is not None
         self.add_label_button.setEnabled(has_data)
         self.play_button.setEnabled(has_data)
-        self.relabel_button.setEnabled(has_rows)
-        self.delete_label_button.setEnabled(has_rows)
+        # Relabel and Remove follow the selected label (see _set_selected_label), not just "any rows".
         self.timeline.update()
 
     def _ml_summary_text(self) -> str:
@@ -530,7 +573,7 @@ class OrcAnalysisScreen(QWidget):
 
     def _populate_table(self) -> None:
         """Fill the event table from the current feature rows without emitting selection signals."""
-        previous = self.feature_table.currentRow()
+        previous = self._selected_label
         self._syncing = True
         try:
             self.feature_table.setUpdatesEnabled(False)
@@ -549,7 +592,9 @@ class OrcAnalysisScreen(QWidget):
             if 0 <= previous < len(self._rows):
                 self.feature_table.selectRow(previous)
             else:
+                # clearSelection alone keeps the old current row, which later acted as a selection.
                 self.feature_table.clearSelection()
+                self.feature_table.setCurrentCell(-1, -1)
         finally:
             self.feature_table.setUpdatesEnabled(True)
             self._syncing = False
@@ -657,7 +702,17 @@ class OrcAnalysisScreen(QWidget):
 
     @Slot(float, float)
     def _on_selection(self, start_s: float, end_s: float) -> None:
-        """Update status, cards and video when the timeline selection changes."""
+        """Update status, cards and video when the timeline selection changes.
+
+        Dragging a fresh range selects no label, so Remove and Relabel stop acting
+        on whichever label was selected before.
+        """
+        self._set_selected_label(self.timeline.active_segment())
+        if self._selected_label < 0 and self.feature_table.currentRow() >= 0:
+            self._syncing = True
+            self.feature_table.clearSelection()
+            self.feature_table.setCurrentCell(-1, -1)
+            self._syncing = False
         self.playback.stop()
         self.timeline.set_cursor(start_s)
         self.selection_label.setText(
@@ -679,6 +734,7 @@ class OrcAnalysisScreen(QWidget):
     @Slot(int)
     def _on_segment_selected(self, index: int) -> None:
         """Mirror a timeline label click in the table."""
+        self._set_selected_label(index)
         if 0 <= index < self.feature_table.rowCount():
             self._syncing = True
             self.feature_table.selectRow(index)
@@ -689,6 +745,7 @@ class OrcAnalysisScreen(QWidget):
         """Highlight the chosen label on the timeline, PCA plot, cards and video."""
         if self._syncing or not (0 <= row < len(self._rows)):
             return
+        self._set_selected_label(row)
         data = self._rows[row]
         self.playback.stop()
         self.timeline.set_active_segment(row)
@@ -702,6 +759,7 @@ class OrcAnalysisScreen(QWidget):
     @Slot(int, float, float)
     def _on_segment_resized(self, index: int, _start_s: float, _end_s: float) -> None:
         """Recompute after a label edge was dragged, keeping that label selected."""
+        self._set_selected_label(index)
         self._autosave()
         self._recompute()
         if 0 <= index < self.feature_table.rowCount():
@@ -727,6 +785,7 @@ class OrcAnalysisScreen(QWidget):
         ds.segments.append(segment)
         ds.segments.sort(key=lambda s: (s.start_s, s.end_s))
         index = next(i for i, s in enumerate(ds.segments) if s is segment)
+        self._set_selected_label(index)
         self._autosave()
         self._recompute()
         self.feature_table.selectRow(index)
@@ -734,9 +793,9 @@ class OrcAnalysisScreen(QWidget):
 
     @Slot()
     def _relabel_selected(self) -> None:
-        """Change the class of the label selected in the table."""
+        """Change the class of the selected label."""
         ds = self._dataset
-        row = self.feature_table.currentRow()
+        row = self._selected_label
         label = self.class_combo.currentText().strip()
         if ds is None or not (0 <= row < len(ds.segments)) or not label:
             return
@@ -753,6 +812,8 @@ class OrcAnalysisScreen(QWidget):
             return
         removed = ds.segments.pop(index)
         self.timeline.clear_selection()
+        # The next label slides into this row; it must not inherit the selection.
+        self._set_selected_label(-1)
         self._autosave()
         self._recompute()
         self.notice.setText(f"Rótulo '{removed.label}' ({removed.start_s:.2f}–{removed.end_s:.2f} s) removido.")
@@ -775,8 +836,11 @@ class OrcAnalysisScreen(QWidget):
             QMessageBox.information(self, "Sessão atual", "Provedor de sessão ao vivo não disponível.")
             return
         try:
-            snap, mic_rate, semg_rate, profile = self._snapshot_provider()
-            dataset = dataset_from_snapshot(snap, mic_rate_hz=mic_rate, semg_rate_hz=semg_rate, profile=profile)
+            snap, mic_rate, semg_rate, profile, *extra = self._snapshot_provider()
+            captured = dict(extra[0]) if extra else {}
+            options = {key: int(captured[key]) for key in ("mic_bits", "semg_bits", "imu_rate_hz") if key in captured}
+            dataset = dataset_from_snapshot(
+                snap, mic_rate_hz=mic_rate, semg_rate_hz=semg_rate, profile=profile, **options)
         except Exception as error:
             QMessageBox.warning(self, "Sessão atual vazia", str(error))
             return

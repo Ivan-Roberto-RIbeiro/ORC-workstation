@@ -21,6 +21,7 @@ from tiresias_workstation.adapters.library_store import entry_to_dict
 from tiresias_workstation.application.fitting_library import FittingLibrary
 from tiresias_workstation.domain.fittings import Audiogram
 from tiresias_workstation.presentation.audiogram_graph import AudiogramGraph
+from tiresias_workstation.presentation.numeric_input import LenientDoubleSpinBox
 from tiresias_workstation.domain.dsp_contract import DSP_PARAMETERS_BY_ID
 from tiresias_workstation.domain.library import (
     LIBRARY_KINDS, CalibrationBand, DeviceCalibration, LibraryEntry, OutputStageConfiguration,
@@ -270,7 +271,7 @@ class LibraryEditor(QDialog):
             ("compression_ratio", "Compression ratio", 1, 100),
             ("ceiling_dbfs_peak", "Output ceiling (dBFS peak)", -89.9, 0),
         ):
-            field = QDoubleSpinBox()
+            field = LenientDoubleSpinBox()
             field.setDecimals(4)
             field.setRange(minimum, maximum)
             field.setValue(getattr(value, key))

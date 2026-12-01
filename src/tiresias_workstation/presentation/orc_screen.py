@@ -12,7 +12,7 @@ import time
 
 from PySide6.QtCore import QSettings, QSignalBlocker, QStandardPaths, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -20,6 +20,7 @@ from tiresias_workstation.application.orc_controller import OrcController, OrcSt
 from tiresias_workstation.domain.orc import (
     IMU_RATE_HZ, MIC_RATE_HZ, SEMG_RATE_HZ, ORC_LOWER_CUTS_HZ, ORC_UPPER_CUTS_HZ, UART_BAUD, UART_BYTES_PER_S,
 )
+from tiresias_workstation.presentation.numeric_input import LenientDoubleSpinBox
 from tiresias_workstation.presentation.orc_audio import OrcAudio
 from tiresias_workstation.presentation.orc_sensor_config_panel import OrcSensorConfigPanel
 from tiresias_workstation.presentation.orc_status_panel import OrcStatusPanel
@@ -301,7 +302,7 @@ class OrcScreen(QWidget):
         self.audio_outputs.setMinimumWidth(160)
         self.audio_outputs.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.audio_refresh = QPushButton("Refresh outputs")
-        self.listen_gain = QDoubleSpinBox()
+        self.listen_gain = LenientDoubleSpinBox()
         self.listen_gain.setRange(0.25, 16)
         self.listen_gain.setSingleStep(.25)
         self.listen_gain.setValue(1)
@@ -323,7 +324,7 @@ class OrcScreen(QWidget):
         graph_heading.setObjectName("pageSubtitle")
         record_layout.addWidget(graph_heading)
         controls = QHBoxLayout()
-        self.time_scale = QDoubleSpinBox()
+        self.time_scale = LenientDoubleSpinBox()
         self.time_scale.setRange(.01, 5)
         self.time_scale.setSingleStep(.1)
         self.time_scale.setValue(5)

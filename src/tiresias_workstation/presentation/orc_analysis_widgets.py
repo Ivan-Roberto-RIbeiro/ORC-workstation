@@ -191,6 +191,10 @@ class TimelineWidget(QWidget):
         """Return the selected ``(start_s, end_s)`` or ``None``."""
         return self._selection
 
+    def active_segment(self) -> int:
+        """Return the index in ``dataset.segments`` of the active label, or ``-1`` for none."""
+        return self._active
+
     def clear_selection(self) -> None:
         """Drop the current range selection without touching labels."""
         self._selection = None

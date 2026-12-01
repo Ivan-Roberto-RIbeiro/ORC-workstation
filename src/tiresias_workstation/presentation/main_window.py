@@ -437,22 +437,38 @@ class MainWindow(QMainWindow):
         return self.orc_screen
 
     def _live_orc_snapshot(self):
-        """Return the active ORC snapshot and rates for the ML dashboard."""
+        """Return the live ORC snapshot, rates, profile and capture format for the Dashboard.
+
+        The bit depths and rates of the packets actually received win over the
+        current link state, so a recording stays described correctly after the
+        link drops or the sensor configuration changes.
+
+        Returns:
+            ``(snapshot, mic_rate_hz, semg_rate_hz, profile, options)`` where
+            ``options`` may hold ``mic_bits``, ``semg_bits`` and ``imu_rate_hz``.
+        """
         if self.orc_screen is None:
             raise ValueError("Nenhuma sessão de captura ativa. Conecte o DK e inicie o Play em Gráficos ou abra um arquivo .MAT.")
         screen = self.orc_screen
         snap = screen.controller.capture.snapshot()
         state = screen.controller.status
+        options: dict[str, int] = {}
         if state.uart:
             cfg = state.sensor_config
             mic_rate = cfg.mic_rate_hz if cfg else 2000
             semg_rate = cfg.semg_rate_hz if cfg else 2000
             profile = "UART_V6"
+            if cfg:
+                options.update(mic_bits=cfg.mic_bits, semg_bits=cfg.semg_bits, imu_rate_hz=cfg.imu_rate_hz)
         elif state.usb:
             mic_rate, semg_rate, profile = 4000, 2500, "PRECISION"
         else:
             mic_rate, semg_rate, profile = 2000, 1500, "ECO"
-        return snap, mic_rate, semg_rate, profile
+        packet = snap.packet
+        if packet is not None:
+            mic_rate, semg_rate = packet.mic_rate_hz, packet.semg_rate_hz
+            options.update(mic_bits=packet.mic_bits, semg_bits=packet.semg_bits)
+        return snap, mic_rate, semg_rate, profile, options
 
     def _ensure_analysis(self):
         """Create the persistent ORC Analysis & ML dashboard screen."""
