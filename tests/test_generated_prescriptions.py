@@ -6,6 +6,7 @@ import json
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from tiresias_workstation.adapters.bundled_prescriptions import (
     BUNDLED_PRESCRIPTION_CATALOG,
@@ -211,6 +212,33 @@ class GeneratedPrescriptionTests(unittest.TestCase):
             export_path.unlink()
             workbench.delete(artifact.artifact_id)
             self.assertEqual(workbench.list_saved(), ())
+
+    def test_failed_export_keeps_existing_portable_copy(self):
+        """A write error must not truncate a file the user already exported."""
+        with tempfile.TemporaryDirectory() as directory:
+            workbench = PrescriptionWorkbench(
+                (PyClarityCamfitRule(),),
+                SigmaDspMapper(),
+                JsonPrescriptionStore(Path(directory)),
+            )
+            artifact = workbench.generate(
+                self.audiogram, rule_id="camfit-compressive-cec1", name="My N1", ear="right")
+            export_path = Path(directory) / "portable-copy.json"
+            export_path.write_text("previous export", encoding="utf-8")
+            original = Path.write_text
+
+            def fail_midway(path, data, *args, **kwargs):
+                original(path, data[: len(data) // 2], *args, **kwargs)
+                raise OSError("disk full")
+
+            with patch.object(Path, "write_text", fail_midway):
+                with self.assertRaises(OSError):
+                    workbench.export(artifact, export_path)
+            self.assertEqual(export_path.read_text(encoding="utf-8"), "previous export")
+            self.assertEqual(
+                sorted(entry.name for entry in Path(directory).iterdir()),
+                ["portable-copy.json"],
+            )
 
     def test_store_rejects_path_traversal(self):
         """Keep get and delete operations inside the local artifact directory."""

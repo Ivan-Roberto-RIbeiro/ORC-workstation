@@ -15,6 +15,7 @@ from threading import RLock
 import time
 import wave
 
+from tiresias_workstation.adapters.atomic_file import atomic_destination
 from tiresias_workstation.domain.orc import (
     BLOCK_MS, IMU_RATE_HZ, MIC_RATE_HZ, MIC_SAMPLES, OrcLayout, OrcPacket, OrcSnapshot,
 )
@@ -383,12 +384,14 @@ class OrcCapture:
         # disk I/O: both BLE ingestion and Qt snapshot polling must stay live.
         try:
             self._record.seek(0)
-            with wave.open(str(path), "wb") as output:
-                output.setnchannels(1)
-                output.setsampwidth(2 if self._recording_layout is not None else 1)
-                output.setframerate(self._recording_rate)
-                while block := self._record.read(65536):
-                    output.writeframesraw(block)
+            # A write error must not truncate a WAV the user already had at this path.
+            with atomic_destination(Path(path)) as temporary:
+                with wave.open(str(temporary), "wb") as output:
+                    output.setnchannels(1)
+                    output.setsampwidth(2 if self._recording_layout is not None else 1)
+                    output.setframerate(self._recording_rate)
+                    while block := self._record.read(65536):
+                        output.writeframesraw(block)
             with self._lock:
                 self._saved = True
         finally:
@@ -550,8 +553,10 @@ class OrcCapture:
             }
             # DK (pitch, roll, yaw) that reads as zero in this take; empty without a zero.
             payload["imu_reference_deg"] = np.asarray(reference or (), dtype=np.int16).reshape(1, -1)
-            with open(path, "wb") as output:
-                savemat(output, payload, do_compression=True)
+            # Same guarantee as save_wav: the previous .mat survives any write error.
+            with atomic_destination(Path(path)) as temporary:
+                with open(temporary, "wb") as output:
+                    savemat(output, payload, do_compression=True)
             with self._lock:
                 self._saved = True
         finally:

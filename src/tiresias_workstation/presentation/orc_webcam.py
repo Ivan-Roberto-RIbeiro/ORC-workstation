@@ -10,6 +10,7 @@ only when the user explicitly starts a camera preview or loads a video file.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -30,6 +31,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from tiresias_workstation.adapters.atomic_file import atomic_destination
 
 
 _LOG = logging.getLogger("orc.webcam")
@@ -536,7 +539,18 @@ class OrcWebcamRecorder(QFrame):
         self._set_status(f"Aviso do gravador de vídeo: {error_string}")
 
     def start_take(self) -> bool:
-        """Begin recording a synchronized .mp4 video take at t = 0.0 s."""
+        """Begin recording a synchronized .mp4 video take at t = 0.0 s.
+
+        Any earlier take is dropped first, even when no video will be recorded
+        now. Otherwise a sensor recording made with the preview off would later
+        be saved next to the previous recording's video as if it were its own.
+
+        Returns:
+            ``True`` if video recording started, ``False`` if this sensor
+            recording has no video (sync off, hidden panel or preview off).
+        """
+        self.discard_take()
+        self._last_saved_mp4 = None
         if not self.sync_enabled or not self.isVisible():
             return False
         # Never open the camera implicitly: the user must have switched the preview on (and authorized it).
@@ -544,7 +558,6 @@ class OrcWebcamRecorder(QFrame):
             self._set_status("● Vídeo não gravado: ligue o preview da webcam antes de gravar.")
             return False
 
-        self.discard_take()
         stamp = int(time.time() * 1000)
         temp_path = self._temp_dir / f"take_{stamp}.mp4"
         self._current_temp_mp4 = temp_path
@@ -573,30 +586,72 @@ class OrcWebcamRecorder(QFrame):
         """Delete any unsaved temporary .mp4 file."""
         if self._is_recording_video:
             self.stop_take()
-        if self._current_temp_mp4 and self._current_temp_mp4.exists():
-            try:
-                self._current_temp_mp4.unlink()
-            except OSError:
-                pass
-        self._current_temp_mp4 = None
+        self._remove_current_temp()
 
     def save_take_alongside(self, sensor_file_path: Path) -> Path | None:
-        """Copy the recorded temporary .mp4 alongside a saved ``.mat`` or ``.wav`` file."""
+        """Copy the recorded temporary .mp4 alongside a saved ``.mat`` or ``.wav`` file.
+
+        The temporary video is consumed by a successful copy, so one take can be
+        attached to one saved recording only. The copy is skipped, keeping the
+        temporary video for another destination, when the sensor file itself is
+        the ``.mp4`` target or the user declines to replace an existing ``.mp4``.
+
+        Args:
+            sensor_file_path: Destination the sensor data was saved to.
+
+        Returns:
+            Path of the saved ``.mp4``, or ``None`` if nothing was copied.
+        """
         if self._is_recording_video:
             self.stop_take()
         src = self._current_temp_mp4
         if src is None or not src.exists() or src.stat().st_size == 0:
             return None
-        dest = Path(sensor_file_path).with_suffix(".mp4")
+        sensor_path = Path(sensor_file_path)
+        dest = sensor_path.with_suffix(".mp4")
+        if os.path.normcase(os.path.abspath(dest)) == os.path.normcase(os.path.abspath(sensor_path)):
+            self._set_status("Vídeo não salvo: o arquivo de dados já usa a extensão .mp4. "
+                             "Salve como .mat ou .wav para guardar o vídeo junto.")
+            return None
+        if dest.exists() and not self._confirm_replace(dest):
+            self._set_status(f"Vídeo mantido: {dest.name} já existe e não foi substituído.")
+            return None
         try:
-            shutil.copy2(src, dest)
-            self._last_saved_mp4 = dest
-            self._set_status(f"💾 Vídeo sincronizado salvo: {dest.name}")
-            self.video_saved.emit(str(dest))
-            return dest
+            # Copy beside the destination and replace it only when complete, so a
+            # write error cannot truncate a video that was already there.
+            with atomic_destination(dest) as temporary:
+                shutil.copy2(src, temporary)
         except OSError as error:
             self._set_status(f"Não foi possível copiar o vídeo .mp4: {error}")
             return None
+        self._last_saved_mp4 = dest
+        self._remove_current_temp()
+        self._set_status(f"💾 Vídeo sincronizado salvo: {dest.name}")
+        self.video_saved.emit(str(dest))
+        return dest
+
+    def _confirm_replace(self, dest: Path) -> bool:
+        """Ask before replacing an ``.mp4`` that is not this recording's video.
+
+        Returns:
+            ``True`` only on an explicit yes; the default answer is no.
+        """
+        answer = QMessageBox.question(
+            self, "Substituir vídeo?",
+            f"Já existe um arquivo de vídeo chamado {dest.name} nesta pasta.\n"
+            "Substituir pelo vídeo desta gravação?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _remove_current_temp(self) -> None:
+        """Delete the temporary take and forget it, ignoring files already gone."""
+        if self._current_temp_mp4 is not None:
+            try:
+                self._current_temp_mp4.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._current_temp_mp4 = None
 
     def _teardown_camera_objects(self) -> None:
         """Stop and schedule deletion of the camera, session, sink and recorder objects."""

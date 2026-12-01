@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from tiresias_workstation.adapters.atomic_file import atomic_destination
 from tiresias_workstation.domain.dsp_contract import DspParameterId
 from tiresias_workstation.domain.fittings import (
     Audiogram,
@@ -327,12 +328,17 @@ class JsonPrescriptionStore:
 
     @staticmethod
     def export(artifact: GeneratedPrescription, path: Path) -> None:
-        """Write a portable copy without changing the local catalog."""
-        path.write_text(
-            json.dumps(artifact_to_dict(artifact), indent=2, ensure_ascii=False)
-            + "\n",
-            encoding="utf-8",
-        )
+        """Write a portable copy without changing the local catalog.
+
+        An existing file at ``path`` is replaced only after the new copy was
+        written completely, so a write error never truncates it.
+        """
+        with atomic_destination(path) as temporary:
+            temporary.write_text(
+                json.dumps(artifact_to_dict(artifact), indent=2, ensure_ascii=False)
+                + "\n",
+                encoding="utf-8",
+            )
 
     def _path(self, artifact_id: str) -> Path:
         """Resolve a validated identifier without permitting path traversal."""

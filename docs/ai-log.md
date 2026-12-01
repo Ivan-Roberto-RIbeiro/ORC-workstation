@@ -1,5 +1,78 @@
 # Registro de intervenções de IA
 
+## 2026-12-01: Ciclo de vida do vídeo e escrita atômica
+
+**Objetivo.** Corrigir os dois primeiros achados da campanha de testes
+(`docs/test-campaign-2026-12-01.md`): vídeo de gravação anterior anexado à
+seguinte e arquivo existente destruído quando a escrita falha.
+
+| Arquivo | Alteração |
+|---|---|
+| `adapters/atomic_file.py` | Novo: `atomic_destination` grava em `.<nome>.<id>.tmp` na mesma pasta, faz fsync e `os.replace`; apaga o temporário em erro |
+| `application/orc_capture.py` | `save_wav` e `save_mat` gravam via `atomic_destination` |
+| `adapters/json_prescription_store.py` | `export` grava via `atomic_destination` |
+| `presentation/orc_webcam.py` | `start_take` descarta o vídeo anterior antes de qualquer retorno antecipado e zera o último salvo; `save_take_alongside` consome o temporário, copia atomicamente, pergunta antes de substituir `.mp4` existente e não copia sobre o próprio arquivo de dados |
+| `presentation/orc_screen.py` | `_refresh` para o vídeo quando a gravação dos sensores não está ativa |
+| `tests/test_atomic_writes.py`, `test_orc_webcam.py`, `test_orc.py`, `test_generated_prescriptions.py` | Novos testes; falhavam antes da correção |
+| `docs/orc.md` | Comportamento descrito |
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Vídeo de uma gravação sem vídeo | recebia o `.mp4` da anterior | nenhum | Dado trocado |
+| `.mp4` temporário após salvar | mantido e reutilizável | removido | Um vídeo por gravação |
+| Parada do vídeo | só no Reset e no botão Parar | também quando a gravação dos sensores termina (verificado a cada atualização, 20 Hz) | Vídeo mais longo que o `.mat` |
+| `.mp4` homônimo existente | sobrescrito sem aviso | confirmação, padrão "Não" | Perda de dados |
+| Falha ao gravar `.wav`, `.mat`, `.mp4`, JSON exportado | destino truncado | destino intacto | Perda de dados |
+| Temporário de escrita | nenhum | `.<nome>.<8 hex>.tmp` na pasta do destino, removido em erro | Substituição atômica |
+
+**Bibliotecas.** Sem dependência nova (`os`, `uuid`). **Impacto entre projetos.**
+Nenhum em firmware ou gateway; formato dos arquivos inalterado.
+
+**Verificações (Windows, offscreen).** Os testes novos falharam antes da
+alteração (arquivo de destino trocado por bytes parciais, vídeo anterior
+anexado; o teste da tela falhou ao retirar só a alteração de `orc_screen.py`).
+`compileall` OK; `unittest discover -s tests`: 242 testes OK em 110 s; `git diff --check` OK.
+
+**Limitações.** Sem câmera real, QtMultimedia real nem diálogo nativo (falsos nos
+testes). Disco cheio é simulado por exceção. Não corrigido: cancelar o fechamento
+da janela ainda encerra a gravação; extensão diferente de `.mat` ainda vira WAV;
+demais achados do relatório. A substituição atômica pode falhar se outro
+programa mantiver o destino aberto no Windows; nesse caso o erro é exibido e o
+arquivo anterior permanece.
+
+## 2026-12-01: Campanha de testes com agentes (leigo, engenheiro, observador)
+
+**Objetivo.** Pedido do usuário: testar a workstation como um usuário leigo e
+como um engenheiro, com um observador que verifica as falhas e os pontos frágeis.
+
+**Alterações.** Nenhum código alterado. Novo relatório completo em
+`docs/test-campaign-2026-12-01.md`.
+
+**Método.** Três subagentes, com transportes, diálogos, câmera, áudio e J-Link
+falsos, Qt offscreen e perfil do usuário isolado. O observador reexecutou os
+scripts principais e leu o código. Os achados estão classificados no relatório
+(confirmado, parcial, refutado, não verificado).
+
+**Principais achados confirmados.** Vídeo antigo salvo como o da gravação nova;
+escrita não atômica que zera o arquivo existente em erro; rótulos sobrescritos ou
+ressuscitados; Remover/Trocar classe agindo no item errado; JSON de biblioteca
+inesperado impede iniciar o app; `save_mat` lento (cerca de 50 s e 1,6 GB para
+20 min); perfis DSP N6/N7 com ganho de LUT incoerente entre pontos (hipótese de
+interpolação da placa não verificada); campo de ganho em pt_BR lê "0.5" como 5.
+
+**Parâmetros.** Nenhum alterado. **Bibliotecas.** Nenhuma instalada; Python 3.14.7
+e PySide6 6.11.1 do `.venv`. **Impacto entre projetos.** O achado DSP N6/N7 vem
+da referência `tiresias-eval` (não disponível, não comparada); firmware e gateway
+não foram tocados.
+
+**Verificações executadas.** `compileall` OK; `unittest discover` offscreen com
+224 testes OK em 110 s; `git diff --check` OK. Scripts da campanha ficam só no
+scratchpad da sessão.
+
+**Limitações e pendências.** Sem hardware real, diálogos nativos do Windows,
+QtMultimedia e `.mp4` reais, gravações acima de 20 min, macOS/Linux, telas
+ocultas. Nenhum achado foi corrigido; correções aguardam decisão do usuário.
+
 ## 2026-12-01: Webcam exibida espelhada
 
 **Objetivo.** Pedido do usuário: espelhar a câmera sem adicionar fragilidade nem

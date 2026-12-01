@@ -772,6 +772,44 @@ class OrcQtTests(unittest.TestCase):
             self.assertFalse(page.prepare_close())
         self.assertTrue(self.controller.capture.snapshot().unsaved)
 
+    def test_video_stops_when_sensor_recording_ends_without_user_action(self):
+        """A dropped link ends the sensor take, so the video take must end with it."""
+        page = self.screen()
+        self.connect_stream()
+
+        class FakeMediaRecorder:
+            def setOutputLocation(self, url):
+                self.output = Path(url.toLocalFile())
+
+            def record(self):
+                self.output.write_bytes(b'VIDEO')
+
+            def stop(self):
+                pass
+
+            def deleteLater(self):
+                pass
+
+        webcam = page.webcam_recorder
+        webcam._recorder = FakeMediaRecorder()
+        webcam._preview_ready = True
+        webcam.preview_btn.blockSignals(True)
+        webcam.preview_btn.setChecked(True)
+        webcam.preview_btn.blockSignals(False)
+        page.show_page('graphs')
+        page.show()
+        webcam.show()
+        self.assertTrue(webcam.isVisible())
+        self.controller.capture.begin_recording()
+        self.assertTrue(webcam.start_take())
+        self.assertTrue(webcam._is_recording_video)
+
+        self.controller.disconnect()
+        self.settle()
+        self.assertFalse(self.controller.capture.snapshot().recording)
+        page._refresh()
+        self.assertFalse(webcam._is_recording_video)
+
     def test_async_save_finishes_deferred_close(self):
         """Save-on-close waits for successful disk I/O before allowing shutdown."""
         page = self.screen()

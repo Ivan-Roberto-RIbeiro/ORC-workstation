@@ -974,6 +974,11 @@ class OrcScreen(QWidget):
             return
         state = self._status
         snapshot = self.controller.capture.snapshot()
+        if not snapshot.recording:
+            # The sensor take can end without a click (Stop, Disconnect, lost link,
+            # layout change); the synchronized video must end with it or it would
+            # run longer than the data it is meant to match. No-op when idle.
+            self.webcam_recorder.stop_take()
         idle = not state.busy
         self.usb_gateway.setEnabled(idle and not state.connected)
         self.uart_test.setEnabled(idle and not state.connected)
