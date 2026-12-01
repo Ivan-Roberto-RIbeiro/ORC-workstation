@@ -9,6 +9,7 @@ link), and shows the sEMG wires once Play starts the SAADC.
 from dataclasses import dataclass
 import math
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QVBoxLayout, QWidget
 
 from tiresias_workstation.domain.orc import AUDIO_DK_VDD_V, OrcDiag
@@ -183,10 +184,17 @@ def evaluate_diag(diag: OrcDiag | None, age_s: float, connected: bool,
 
 
 class OrcStatusPanel(QFrame):
-    """Show one colored row per sensor/channel; repaint only changed labels."""
+    """Show the active sensors/channels in two columns; repaint only changes.
+
+    Idle rows (no data, stopped, simulated or disabled) are hidden. Warnings and
+    errors stay visible, and so does the link row, so the panel is never empty.
+
+    Attributes:
+        grid: Two-column layout holding the currently visible cells.
+    """
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        """Build the static grid without touching any backend."""
+        """Build one detached cell per row without touching any backend."""
         super().__init__(parent)
         self.setObjectName("orcStatusPanel")
         self.setFrameShape(QFrame.Shape.StyledPanel)
@@ -195,22 +203,34 @@ class OrcStatusPanel(QFrame):
         title = QLabel("Status dos sensores e canais · modo teste UART")
         title.setObjectName("pageSubtitle")
         layout.addWidget(title)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(4)
-        grid.setColumnStretch(3, 1)
-        self._labels = []
-        for row, name in enumerate(ROW_NAMES):
+        self.grid = QGridLayout()
+        self.grid.setHorizontalSpacing(24)
+        self.grid.setVerticalSpacing(8)
+        self.grid.setColumnStretch(0, 1)
+        self.grid.setColumnStretch(1, 1)
+        self._cells = []
+        for name in ROW_NAMES:
+            # Parented from the start so showing a cell never opens a window.
+            cell = QWidget(self)
+            cell.setAccessibleName(name)
+            cell.hide()
+            body = QGridLayout(cell)
+            body.setContentsMargins(0, 0, 0, 0)
+            body.setHorizontalSpacing(8)
+            body.setVerticalSpacing(2)
+            body.setColumnStretch(2, 1)
             dot, label, state, detail = QLabel("●"), QLabel(name), QLabel("—"), QLabel("")
-            label.setMinimumWidth(230)
-            state.setMinimumWidth(230)
+            state.setWordWrap(True)
             detail.setWordWrap(True)
             detail.setObjectName("pageSubtitle")
             dot.setAccessibleName(f"Severidade: {name}")
-            for column, widget in enumerate((dot, label, state, detail)):
-                grid.addWidget(widget, row, column)
-            self._labels.append((dot, state, detail))
-        layout.addLayout(grid)
+            body.addWidget(dot, 0, 0)
+            body.addWidget(label, 0, 1)
+            body.addWidget(state, 0, 2)
+            body.addWidget(detail, 1, 1, 1, 2)
+            self._cells.append((cell, dot, state, detail))
+        layout.addLayout(self.grid)
+        self._visible = ()
         self._previous = None
         self._shown = None
 
@@ -230,12 +250,38 @@ class OrcStatusPanel(QFrame):
         elif diag is not None and diag is not self._shown:
             self._previous, self._shown = self._shown, diag
         rows = evaluate_diag(diag, age_s, connected, self._previous, error)
-        for (dot, state, detail), row in zip(self._labels, rows):
+        # The first row is the link: it explains why the others are missing.
+        self._arrange(tuple(i for i, row in enumerate(rows) if i == 0 or row.level != IDLE))
+        for (cell, dot, state, detail), row in zip(self._cells, rows):
+            # Healthy rows keep their numbers in the tooltip to save height.
+            inline = "" if row.level == OK else row.detail
+            if cell.toolTip() != row.detail:
+                cell.setToolTip(row.detail)
             style = f"color: {COLORS[row.level]};"
             if dot.styleSheet() != style:
                 dot.setStyleSheet(style)
                 state.setStyleSheet(style)
             if state.text() != row.state:
                 state.setText(row.state)
-            if detail.text() != row.detail:
-                detail.setText(row.detail)
+            if detail.text() != inline:
+                detail.setText(inline)
+            detail.setVisible(bool(inline))
+
+    def _arrange(self, visible: tuple[int, ...]) -> None:
+        """Place the visible cells top-down in two columns when the set changes.
+
+        Args:
+            visible: Indexes into ``ROW_NAMES`` to display, in display order.
+        """
+        if visible == self._visible:
+            return
+        for index in self._visible:
+            cell = self._cells[index][0]
+            self.grid.removeWidget(cell)
+            cell.hide()
+        per_column = (len(visible) + 1) // 2
+        for position, index in enumerate(visible):
+            cell = self._cells[index][0]
+            self.grid.addWidget(cell, position % per_column, position // per_column, Qt.AlignmentFlag.AlignTop)
+            cell.show()
+        self._visible = visible

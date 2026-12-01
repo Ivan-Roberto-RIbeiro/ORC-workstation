@@ -312,6 +312,22 @@ gravado na Audio DK. O link usa o **USB de debug (J-Link)** da DK: escolha a
 O SAADC só amostra durante o stream, então os fios L/R ficam cinza ("Parado")
 antes do Play.
 
+**Exibição (01/12/2026)** — objetivo: ganhar espaço vertical e facilitar a
+leitura. Vale para as duas instâncias do painel (Gráficos e CONFIG → Status):
+
+| Item | Antes | Depois |
+|---|---|---|
+| Linhas exibidas | 7, sempre | só as ativas: verde, amarelo ou vermelho; o Link UART aparece sempre |
+| Linhas cinza (sem dados, parado, simulado, canal 2 desativado) | visíveis | ocultas |
+| Disposição | 1 coluna (até 7 linhas) | 2 colunas, preenchidas de cima para baixo (até 3 linhas) |
+| Detalhes | sempre na linha | abaixo do nome só quando não está verde; nos verdes, na dica ao passar o mouse |
+
+Alertas e erros continuam visíveis para que uma falha não suma da tela. As regras
+de severidade (`evaluate_diag`) não mudaram. Alterados:
+`presentation/orc_status_panel.py` e `tests/test_orc_uart.py`. Sem mudança em
+firmware, gateway, protocolo ou dependências (PySide6 na faixa já declarada). Não
+testado com o DK físico.
+
 ### Área "Sensores" (ORC → Configuração, só no modo UART) — 07/11/2026
 
 `presentation/orc_sensor_config_panel.py` tem uma área por sensor:

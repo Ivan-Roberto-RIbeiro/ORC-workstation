@@ -1,7 +1,7 @@
 """Verify the ORC UART test-mode framing, DIAG decoding and status rules offline.
 
-No serial port, Audio DK or GUI window is opened: frames are built in memory and
-``evaluate_diag`` is a pure function.
+No serial port, Audio DK or GUI window is opened: frames are built in memory,
+``evaluate_diag`` is a pure function and the status widget is never shown.
 """
 
 import dataclasses
@@ -10,6 +10,7 @@ import unittest
 import zlib
 
 import lz4.block
+from PySide6.QtWidgets import QApplication
 
 from tiresias_workstation.adapters.orc_protocol import (
     DIAG_V1, decode_orc_diag, decode_orc_packet, decode_orc_sensor_config, encode_orc_sensor_config, unpack_bits,
@@ -18,7 +19,9 @@ from tiresias_workstation.application.orc_capture import OrcCapture
 from tiresias_workstation.domain.orc import OrcSensorConfig
 from tiresias_workstation.adapters.orc_uart import HELLO, MAGIC, UART_MAX_PAYLOAD, OrcUartTransport
 from tiresias_workstation.adapters.orc_usb import HEADER, FrameDecoder, encode_frame
-from tiresias_workstation.presentation.orc_status_panel import ERROR, IDLE, OK, ROW_NAMES, WARN, evaluate_diag
+from tiresias_workstation.presentation.orc_status_panel import (
+    ERROR, IDLE, OK, ROW_NAMES, WARN, OrcStatusPanel, evaluate_diag,
+)
 
 
 def diag_bytes(**overrides) -> bytes:
@@ -232,6 +235,47 @@ class StatusRulesTest(unittest.TestCase):
         before = decode_orc_diag(diag_bytes())
         after = dataclasses.replace(before, rx_errors=3)
         self.assertEqual(evaluate_diag(after, 0.1, True, before)[0].level, WARN)
+
+
+class StatusPanelLayoutTest(unittest.TestCase):
+    """The widget lists only active rows, split into two columns."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Share one Qt application, as required before building widgets."""
+        cls.app = QApplication.instance() or QApplication([])
+
+    def cells(self, panel: OrcStatusPanel) -> dict[str, tuple[int, int]]:
+        """Map each visible row name to its (grid row, grid column)."""
+        positions = {}
+        for index in range(panel.grid.count()):
+            widget = panel.grid.itemAt(index).widget()
+            if not widget.isHidden():
+                row, column, _, _ = panel.grid.getItemPosition(index)
+                positions[widget.accessibleName()] = (row, column)
+        return positions
+
+    def test_disconnected_shows_only_link(self) -> None:
+        """Without a session every sensor is inactive, but the link row stays."""
+        panel = OrcStatusPanel()
+        panel.show_diag(None, 0.0, False)
+        self.assertEqual(self.cells(panel), {ROW_NAMES[0]: (0, 0)})
+
+    def test_active_rows_fill_two_columns(self) -> None:
+        """Six active rows fill three per column and the disabled channel is hidden."""
+        panel = OrcStatusPanel()
+        panel.show_diag(decode_orc_diag(diag_bytes()), 0.1, True)
+        self.assertEqual(self.cells(panel), {name: (i % 3, i // 3) for i, name in enumerate(ROW_NAMES[:-1])})
+
+    def test_rows_reflow_and_faults_stay_visible(self) -> None:
+        """Stopping the stream drops idle sEMG rows; an IMU error stays on screen."""
+        panel = OrcStatusPanel()
+        panel.show_diag(decode_orc_diag(diag_bytes()), 0.1, True)
+        stopped = diag_bytes(flags=0b0000_1100, samples=0, l_last=0, l_min=0, l_max=0,
+                             r_last=0, r_min=0, r_max=0)
+        panel.show_diag(decode_orc_diag(stopped), 0.1, True)
+        self.assertEqual(self.cells(panel),
+                         {ROW_NAMES[0]: (0, 0), ROW_NAMES[1]: (1, 0), ROW_NAMES[2]: (0, 1)})
 
 
 if __name__ == "__main__":
