@@ -14,7 +14,8 @@ A seção **ORC** do menu lateral contém:
 - **Gráficos**: microfone, dois sEMGs e pitch/roll/yaw sobrepostos, **Play/Stop**,
   **Listen**, **Gravar WAV**, **Salvar WAV** e as caixinhas **Mostrar:
   Microfone / sEMG / IMU**, que escolhem os gráficos exibidos (todas marcadas ao
-  abrir o app; não afetam aquisição nem gravação). Trocar de página não
+  abrir o app; não afetam aquisição nem gravação), **⌖ Zerar IMU** (ver
+  [Zerar IMU](#zerar-imu-referência-na-workstation)). Trocar de página não
   interrompe aquisição, áudio ou gravação.
 
 O bitrate (linha **Comunicação**) é a soma dos tamanhos dos pacotes ORC válidos
@@ -108,6 +109,40 @@ Valores inválidos, mais antigos que 100 ms
 ou pertencentes a uma transmissão pausada não aparecem como leitura atual.
 Sem sensor, a tela solicita conferir RTT/ligação, sem inventar valores.
 Ligação declarada no DK: SDA=P1.02, SCL=P1.03, INT1=P1.14, endereço I2C 0x68.
+
+### Zerar IMU (referência na workstation)
+
+O botão **⌖ Zerar IMU**, na página Gráficos ao lado de **↻ Reset DK**, toma a
+orientação atual como referência: Pitch, Roll e Yaw passam a 0° nas leituras, no
+gráfico, no Dashboard ML ao vivo e nas gravações. Vale para os três modos de
+recepção e não envia comando ao DK (não depende de firmware novo).
+
+- Exige leitura válida recebida no último 1 s e gravação parada; assim cada
+  gravação tem uma única referência. Outro clique redefine a referência.
+- A referência atravessa Stop/Play e é apagada em uma nova conexão, porque um DK
+  reiniciado recomeça a orientação. Ao zerar, as curvas da IMU recomeçam.
+- A correção é uma composição de rotações (`domain/orientation.py`), não uma
+  subtração eixo a eixo. Com a placa em pé, subtrair ângulos mistura os eixos,
+  pois Pitch fica perto de ±90°, onde Roll e Yaw se confundem.
+- **Yaw** é o giro em torno da vertical. **Roll** é a inclinação em torno da
+  frente da referência e **Pitch** em torno do eixo horizontal perpendicular. A
+  frente é a normal da placa quando ela está em pé (normal a menos de 45° da
+  horizontal) e o eixo X quando está deitada. Com a placa em pé na lateral do
+  pescoço, Pitch e Roll trocam de lugar; com a normal voltada para trás, os
+  sinais dos dois invertem. Essa correspondência ainda não foi conferida em
+  hardware.
+- A resolução continua de 1° e o erro de arredondamento pode chegar a cerca de
+  2°. O yaw segue sem magnetômetro e deriva lentamente.
+- O `.mat` grava os ângulos já referenciados e `imu_reference_deg` `[1 × 3]` com
+  os ângulos do DK que valem zero (`[1 × 0]` sem referência).
+- O painel de diagnóstico UART (DIAG) e o indicador **Zero IMU** continuam
+  mostrando o estado do próprio DK. Se o botão 5 for pressionado depois de zerar
+  no app, clique em **Zerar IMU** novamente.
+
+No gráfico ao vivo, na interpolação do `.mat` e na velocidade angular da análise,
+-180° e +180° são a mesma direção: a passagem segue o arco curto e o gráfico ao
+vivo não liga os dois extremos com um traço. A linha do tempo do Dashboard e as
+médias e amplitudes de ângulos por janela ainda tratam os valores como lineares.
 
 ## Escuta ao vivo
 

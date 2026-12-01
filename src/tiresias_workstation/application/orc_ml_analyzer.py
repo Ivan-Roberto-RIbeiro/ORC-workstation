@@ -315,9 +315,9 @@ def compute_imu_angular_speed(
     if len(p) < 2:
         return np.zeros_like(p)
     step = max(1, int(round(rate_hz * 0.02)))
-    dp = (p[step:] - p[:-step]) * (rate_hz / float(step))
-    dr = (r[step:] - r[:-step]) * (rate_hz / float(step))
-    dy = (y[step:] - y[:-step]) * (rate_hz / float(step))
+    # Angle differences take the short arc, so crossing +/-180 is not a full turn.
+    dp, dr, dy = (((v[step:] - v[:-step] + 180.0) % 360.0 - 180.0) * (rate_hz / float(step))
+                  for v in (p, r, y))
     speed = np.sqrt(dp * dp + dr * dr + dy * dy).astype(np.float32)
     padded = np.pad(speed, (step // 2, len(p) - len(speed) - (step // 2)), mode="edge")
     return compute_rms_envelope(padded, rate_hz, window_ms=smooth_ms)

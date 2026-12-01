@@ -6,6 +6,7 @@ long acquisition does not grow the GUI event queue or recording RAM forever.
 """
 
 from collections import deque
+from dataclasses import replace
 import math
 from pathlib import Path
 import struct
@@ -17,6 +18,7 @@ import wave
 from tiresias_workstation.domain.orc import (
     BLOCK_MS, IMU_RATE_HZ, MIC_RATE_HZ, MIC_SAMPLES, OrcLayout, OrcPacket, OrcSnapshot,
 )
+from tiresias_workstation.domain.orientation import relative_angles, wrap_degrees
 
 RECORD_STRUCT = struct.Struct("<HHBhhhH40b60h")
 # Wire v6 take: fixed header, then mic_n native int16 and semg_n native int16 (L - R only).
@@ -24,8 +26,12 @@ RECORD6_HEAD = struct.Struct("<HHBhhhHBB")
 
 
 def _interpolate_series_1d(knots_x: list[float], knots_y: list[float],
-                           total_len: int, valid_end: int) -> list[float]:
-    """Connect measured (x, y) knots with straight lines across [knots_x[0], valid_end]."""
+                           total_len: int, valid_end: int, *, circular: bool = False) -> list[float]:
+    """Connect measured (x, y) knots with straight lines across [knots_x[0], valid_end].
+
+    Args:
+        circular: Treat values as angles in degrees and cross +/-180 by the short arc.
+    """
     out = [float("nan")] * total_len
     if not knots_x or total_len <= 0:
         return out
@@ -48,7 +54,9 @@ def _interpolate_series_1d(knots_x: list[float], knots_y: list[float],
         elif idx >= x1:
             out[idx] = y1
         else:
-            out[idx] = y0 + (y1 - y0) * ((idx - x0) / (x1 - x0))
+            delta = wrap_degrees(y1 - y0) if circular else y1 - y0
+            value = y0 + delta * ((idx - x0) / (x1 - x0))
+            out[idx] = wrap_degrees(value) if circular else value
     return out
 
 
@@ -70,6 +78,9 @@ class OrcCapture:
         self._blocks = SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
         self._playback: deque[tuple[int, ...]] = deque(maxlen=200 // BLOCK_MS)
         self._listening = False
+        # IMU zero set by the user: it outlives streams, not DK connections.
+        self._imu_reference: tuple[int, int, int] | None = None
+        self._recording_reference: tuple[int, int, int] | None = None
         self.reset_stream()
 
     def reset_stream(self, version: int = 4) -> None:
@@ -83,6 +94,7 @@ class OrcCapture:
             self._configure_rates(4000 if version == 5 else 2000, 2500 if version == 5 else 1500,
                                   10 if version == 5 else 20)
             self._packet: OrcPacket | None = None
+            self._imu_sensor: tuple[int, int, int | None] | None = None
             self._received = self._lost = self._invalid = self._truncated = 0
             self._last_received = 0.0
             self._traffic: deque[tuple[float, int, int]] = deque(maxlen=1000)
@@ -99,6 +111,47 @@ class OrcCapture:
         self._imu_last: list[float | None] = [None, None, None]
         self._imu_gaps: list[int] = [0, 0, 0]
         self._playback = deque(maxlen=200 // self._block_ms)
+
+    def zero_imu(self) -> tuple[int, int, int]:
+        """Make the current orientation read 0 degrees in pitch, roll and yaw.
+
+        The reference is applied by this application to displayed and recorded
+        angles; the DK is not commanded. IMU plot histories restart.
+
+        Returns:
+            The DK ``(pitch, roll, yaw)`` in degrees taken as the new reference.
+
+        Raises:
+            ValueError: While recording, or without a valid reading from the
+                last second.
+        """
+        with self._lock:
+            if self._recording:
+                raise ValueError("Pare a gravação antes de zerar a IMU.")
+            if self._imu_sensor is None or time.monotonic() - self._last_received > 1.0:
+                raise ValueError("Sem leitura recente da IMU para usar como referência.")
+            pitch, roll, yaw = self._imu_sensor
+            self._imu_reference = (pitch, roll, yaw or 0)
+            self._packet = replace(self._packet, pitch=0, roll=0, yaw=None if yaw is None else 0)
+            for channel in self._imu:
+                channel.clear()
+            self._imu_last = [None, None, None]
+            self._imu_gaps = [0, 0, 0]
+            return self._imu_reference
+
+    def clear_imu_reference(self) -> None:
+        """Return to the DK angles; used when a new connection invalidates the zero."""
+        with self._lock:
+            self._imu_reference = None
+
+    def _apply_imu_reference(self, packet: OrcPacket) -> OrcPacket:
+        """Return the packet with angles relative to the zero; caller holds the lock."""
+        if self._imu_reference is None or packet.pitch is None:
+            return packet
+        pitch, roll, yaw = relative_angles((packet.pitch, packet.roll, packet.yaw or 0),
+                                           self._imu_reference)
+        return replace(packet, pitch=round(pitch), roll=round(roll),
+                       yaw=None if packet.yaw is None else round(yaw))
 
     def reject(self) -> None:
         """Count one malformed notification without appending fake samples."""
@@ -145,6 +198,9 @@ class OrcCapture:
                 self._imu_last = [None, None, None]
                 self._imu_gaps = [0, 0, 0]
                 self._playback.clear()
+            self._imu_sensor = ((packet.pitch, packet.roll, packet.yaw)
+                                if packet.pitch is not None and packet.imu_age_ms <= 100 else None)
+            packet = self._apply_imu_reference(packet)
             self._received += 1
             self._lost += missing
             self._truncated += int(missing > max_gap)
@@ -162,10 +218,11 @@ class OrcCapture:
                     gap = self._imu_gaps[axis]
                     if self._imu_last[axis] is not None and gap > 0:
                         start_val = self._imu_last[axis]
-                        step = (float(angle) - start_val) / (gap + 1)
+                        step = wrap_degrees(float(angle) - start_val) / (gap + 1)
                         fill_count = min(gap, len(history))
                         for k in range(1, fill_count + 1):
-                            history[-fill_count - 1 + k] = start_val + step * (gap - fill_count + k)
+                            history[-fill_count - 1 + k] = wrap_degrees(
+                                start_val + step * (gap - fill_count + k))
                     history.append(float(angle))
                     self._imu_last[axis] = float(angle)
                     self._imu_gaps[axis] = 0
@@ -259,7 +316,8 @@ class OrcCapture:
                                (tuple(self._imu[0]), tuple(self._imu[1]), tuple(self._imu[2])),
                                self._recording_rate,
                                float(sum(size for _, size, _ in self._traffic) * 8),
-                               float(sum(raw for _, _, raw in self._traffic) * 8))
+                               float(sum(raw for _, _, raw in self._traffic) * 8),
+                               self._imu_reference)
 
     def begin_recording(self) -> None:
         """Start a new take only after the previous one was saved/discarded.
@@ -279,6 +337,7 @@ class OrcCapture:
             self._recording_rate = self._mic_rate
             self._recording_version = self._version
             self._recording_layout = self._layout
+            self._recording_reference = self._imu_reference
             self._recording = True
 
     def stop_recording(self) -> None:
@@ -354,6 +413,7 @@ class OrcCapture:
             version = self._recording_version
             mic_rate = self._recording_rate
             layout = self._recording_layout
+            reference = self._recording_reference
         if layout is not None:
             semg_rate, semg_pairs, block_ms = layout.semg_rate_hz, layout.semg_samples, layout.block_ms
             mic_block = layout.mic_samples
@@ -424,7 +484,8 @@ class OrcCapture:
             mic_name = f"mic_pcm{layout.mic_bits}" if layout is not None else "mic_pcm8"
             imu_cols = [
                 np.asarray(
-                    _interpolate_series_1d(imu_knots_x[a], imu_knots_y[a], total_mic, imu_valid_end[a]),
+                    _interpolate_series_1d(imu_knots_x[a], imu_knots_y[a], total_mic, imu_valid_end[a],
+                                           circular=True),
                     dtype=np.float32,
                 ).reshape(-1, 1)
                 for a in range(3)
@@ -443,7 +504,7 @@ class OrcCapture:
                 by = [float(row[axis]) for row in imu_raw_blocks if math.isfinite(row[axis])]
                 if bx:
                     imu_block_interp[:, axis] = np.asarray(
-                        _interpolate_series_1d(bx, by, len(imu_raw_blocks), int(bx[-1])),
+                        _interpolate_series_1d(bx, by, len(imu_raw_blocks), int(bx[-1]), circular=True),
                         dtype=np.float32,
                     )
             data_aligned = np.hstack((
@@ -487,6 +548,8 @@ class OrcCapture:
                     np.asarray(semg_ch_raw[1], dtype=np.float32),
                 )),
             }
+            # DK (pitch, roll, yaw) that reads as zero in this take; empty without a zero.
+            payload["imu_reference_deg"] = np.asarray(reference or (), dtype=np.int16).reshape(1, -1)
             with open(path, "wb") as output:
                 savemat(output, payload, do_compression=True)
             with self._lock:

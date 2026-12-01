@@ -1,5 +1,57 @@
 # Registro de intervenções de IA
 
+## 2026-12-01: IMU com eixos misturados e botão Zerar IMU
+
+**Objetivo.** Usuário relatou dados da IMU "embananados" (linhas saltando no
+gráfico e eixos misturados, modo teste UART, placa em pé ou no pescoço) e pediu
+um botão ao lado do Reset DK que zere os três ângulos.
+
+**Causas identificadas por leitura de código e testes.**
+
+- Com a placa em pé, o Pitch do DK fica perto de ±90°, onde Roll e Yaw em ângulos
+  de Euler se confundem (inferência a partir da montagem informada; não há
+  gravação do problema).
+- A workstation interpolava e desenhava ângulos como valores lineares: de -180°
+  para +180° passava por 0°, riscava o gráfico inteiro e gerava velocidade angular
+  falsa (8950 °/s no teste, para um passo de 2°).
+
+As fórmulas de fusão e do botão 5 em `orc_controls.c` foram lidas e não se
+achou erro de sinal nas revisadas; nenhum firmware foi alterado.
+
+**Código.** Novos `domain/orientation.py` e `tests/test_orc_imu_reference.py`;
+alterados `application/orc_capture.py` (`zero_imu`, `clear_imu_reference`),
+`application/orc_controller.py`, `application/orc_ml_analyzer.py`,
+`domain/orc.py` (`OrcSnapshot.imu_reference`), `presentation/orc_screen.py`,
+`presentation/orc_waveform.py` (`wrap`) e `tests/test_orc.py`. Funcionamento e
+convenção de eixos em `docs/orc.md`.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Referência da IMU no app | não havia | rotação capturada pelo botão, apagada ao conectar | Pedido do usuário |
+| Idade máxima da leitura para zerar | não havia | 1 s desde o último pacote, IMU válida (≤ 100 ms) | Não referenciar dado parado |
+| Zerar durante gravação | não havia | recusado | Uma referência por gravação |
+| Eixo de frente da referência | não havia | normal da placa se a menos de 45° da horizontal; senão eixo X | Placa em pé; deitada segue o botão 5 |
+| Passagem ±180° (gráfico, histórico, `.mat`, velocidade angular) | linear | arco curto, 360° de período | Corrigir saltos |
+| `.mat` | sem referência | novo `imu_reference_deg` (graus) | Permitir interpretar os ângulos |
+
+Um teste existente esperava Roll 0° entre -180° e +180°; passou a esperar 180°.
+
+**Bibliotecas.** Sem dependência nova. A matemática usa só `math`; PySide6 e
+numpy já presentes.
+
+**Impacto entre projetos.** Nenhum em firmware ou gateway; protocolo inalterado.
+Sincronização com `C:\tiresias-workstation-main` não feita.
+
+**Verificações (Windows, offscreen).** Os testes novos falharam antes da
+implementação e passaram depois; `unittest discover -s tests`: 220 testes, OK.
+Capturas offscreen de Gráficos em 960 e 1128 px conferiram a posição do botão.
+
+**Limitações e pendências.** Sem teste com hardware. O usuário precisa reiniciar
+o app, zerar na posição de uso e conferir se cada movimento altera o eixo
+esperado (sinais e troca Pitch/Roll dependem da montagem). A linha do tempo do
+Dashboard e as estatísticas de ângulo por janela não tratam ±180°. No firmware, o
+botão 5 com a placa em pé ainda escolhe a frente pelo eixo X, quase vertical.
+
 ## 2026-11-30: botão de reset do DK pelo J-Link
 
 **Objetivo.** Pedido do usuário: botão para reiniciar o DK; escolhido o caminho

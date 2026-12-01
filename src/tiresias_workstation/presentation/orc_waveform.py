@@ -27,6 +27,8 @@ class OrcWaveform(QWidget):
         self._samples: tuple[float, ...] = ()
         self._series: tuple[tuple[str, QColor, tuple[float, ...]], ...] = ()
         self._available = False
+        # Full period of a circular quantity (360 for degrees); None for linear signals.
+        self.wrap: float | None = None
         self.setMinimumHeight(132)
         self.setAccessibleName(title)
 
@@ -94,6 +96,9 @@ class OrcWaveform(QWidget):
         painter.setClipRect(plot)
         painter.setPen(QPen(color, 1))
         previous = None
+        # A step larger than half a period is a wrap, which must not be joined.
+        limit = self.wrap / 2 if self.wrap else math.inf
+        last = math.nan
         if count <= columns:
             # At high zoom, connect actual samples instead of empty pixel bins.
             for index, value in enumerate(values):
@@ -102,11 +107,11 @@ class OrcWaveform(QWidget):
                     continue
                 point = QPointF(plot.left() + (pad + index) * plot.width() / max(1, count - 1),
                                 plot.center().y() - (value - self.offset) * plot.height() / (2 * self.amplitude))
-                if previous is not None:
+                if previous is not None and not abs(value - last) > limit:
                     painter.drawLine(previous, point)
                 else:
                     painter.drawPoint(point)
-                previous = point
+                previous, last = point, value
             return
         for col in range(columns):
             start = max(0, int(col * count / columns) - pad)
@@ -120,9 +125,13 @@ class OrcWaveform(QWidget):
             scale = plot.height() / (2 * self.amplitude)
             high = plot.center().y() - (max(valid) - self.offset) * scale
             low = plot.center().y() - (min(valid) - self.offset) * scale
-            painter.drawLine(QPointF(x, high), QPointF(x, low))
-            # Do not bridge a detected gap inside a min/max bucket.
             point = QPointF(x, plot.center().y() - (valid[-1] - self.offset) * scale)
-            if previous is not None and len(valid) == len(chunk):
+            if max(valid) - min(valid) > limit:
+                painter.drawPoint(point)
+            else:
+                painter.drawLine(QPointF(x, high), QPointF(x, low))
+            # Do not bridge a detected gap inside a min/max bucket.
+            if previous is not None and len(valid) == len(chunk) and not abs(valid[0] - last) > limit:
                 painter.drawLine(previous, point)
             previous = point if len(valid) == len(chunk) else None
+            last = valid[-1]

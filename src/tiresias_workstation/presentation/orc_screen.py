@@ -188,6 +188,10 @@ class OrcScreen(QWidget):
         self.reset_button = QPushButton("↻ Reset DK")
         self.reset_button.setToolTip("Reinicia o nRF5340 Audio DK pelo J-Link (cabo USB de debug). "
                                      "Interrompe a transmissão e desconecta.")
+        self.zero_imu_button = QPushButton("⌖ Zerar IMU")
+        self.zero_imu_button.setToolTip(
+            "Usa a posição atual como referência: Pitch, Roll e Yaw passam a 0° na tela e nas gravações. "
+            "Requer leitura recente da IMU e gravação parada. Vale até reconectar o DK; não usa o botão 5.")
         for widget in (
             self.start_button,
             self.stop_button,
@@ -388,6 +392,7 @@ class OrcScreen(QWidget):
                       OrcWaveform("sEMG 2 · PCM12", SEMG_RATE_HZ, color="#775da6", amplitude=2048)]
         self.imu_plot = OrcWaveform("BMI270 · Pitch / Roll / Yaw (°)", IMU_RATE_HZ,
                                     color="#2463c1", amplitude=180)
+        self.imu_plot.wrap = 360
         graphs = QWidget()
         graph_layout = QVBoxLayout(graphs)
         graph_layout.setContentsMargins(0, 0, 0, 0)
@@ -408,6 +413,7 @@ class OrcScreen(QWidget):
             self.graph_checks.append(check)
         selection_row.addStretch()
         # Kept out of the full toolbar, which would clip its labels at the minimum width.
+        selection_row.addWidget(self.zero_imu_button)
         selection_row.addWidget(self.reset_button)
         self.graphs_layout.addLayout(selection_row)
         self.graph_scroll = QScrollArea()
@@ -426,6 +432,7 @@ class OrcScreen(QWidget):
         self.start_button.clicked.connect(self._start_stream)
         self.stop_button.clicked.connect(self._stop_stream)
         self.reset_button.clicked.connect(self._reset_dk)
+        self.zero_imu_button.clicked.connect(self._zero_imu)
         self.record_button.clicked.connect(self._record)
         self.save_button.clicked.connect(self._save)
         self.listen_button.toggled.connect(self._listen)
@@ -634,6 +641,17 @@ class OrcScreen(QWidget):
         self.notice.setText("Reiniciando o DK pelo J-Link…")
         if not self.controller.reset_board():
             self._error("O reset não foi agendado. Aguarde a operação em andamento.")
+
+    @Slot()
+    def _zero_imu(self) -> None:
+        """Take the current orientation as the application's 0 degrees reference."""
+        try:
+            self.controller.capture.zero_imu()
+        except ValueError as error:
+            self._error(str(error))
+            return
+        self.notice.setText("IMU zerada: a posição atual é a referência (Pitch, Roll e Yaw = 0°).")
+        self._refresh()
 
     @Slot(str)
     def _reset_done(self, serial: str) -> None:
@@ -1050,9 +1068,11 @@ class OrcScreen(QWidget):
         self.pitch_label.setText(f"Pitch: {packet.pitch:+d}°" if imu_live else "Pitch: —")
         self.roll_label.setText(f"Roll: {packet.roll:+d}°" if imu_live else "Roll: —")
         self.yaw_label.setText(f"Yaw: {packet.yaw:+d}°" if (imu_live and packet.yaw is not None) else "Yaw: —")
+        self.zero_imu_button.setEnabled(imu_live and not snapshot.recording)
+        zero_note = " · zero no app" if snapshot.imu_reference else ""
         self.imu_label.setText(
-            ("BMI270 real · 50 Hz · 6-axis fusion (relative yaw, no mag)"
-             if packet and packet.yaw is not None else "BMI270 real · 50 Hz · tilt from gravity")
+            (("BMI270 real · 50 Hz · 6-axis fusion (relative yaw, no mag)"
+              if packet and packet.yaw is not None else "BMI270 real · 50 Hz · tilt from gravity") + zero_note)
             if imu_live else "BMI270 · no current reading; check RTT / I2C")
         emg = bool(packet and packet.semg is not None)
         if packet is None:

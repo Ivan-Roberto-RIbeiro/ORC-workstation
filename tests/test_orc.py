@@ -25,6 +25,7 @@ from tiresias_workstation.domain.devices import DiscoveredDevice
 from tiresias_workstation.presentation.main_window import MainWindow
 from tiresias_workstation.presentation.orc_audio import playback_bytes
 from tiresias_workstation.presentation.orc_screen import OrcScreen
+from tiresias_workstation.presentation.orc_waveform import OrcWaveform
 from tiresias_workstation.presentation.theme import apply_light_theme
 from test_device_discovery_screen import FakeController
 
@@ -209,7 +210,8 @@ class ProtocolCaptureTests(unittest.TestCase):
         history = self.capture.snapshot().imu
         self.assertEqual((history[0][0], history[1][0]), (0, -180))
         self.assertTrue(math.isnan(history[2][0]))
-        self.assertEqual((history[0][1], history[1][1]), (45.0, 0.0))
+        # -180 and +180 are one direction, so the filled roll point stays there.
+        self.assertEqual((history[0][1], abs(history[1][1])), (45.0, 180.0))
         self.assertTrue(math.isnan(history[2][1]))
         self.assertEqual((history[0][2], history[1][2], history[2][2]), (90, 180, -180))
         self.capture.ingest(decode_orc_packet(frame(3, yaw_packet=True)))
@@ -830,6 +832,59 @@ class OrcQtTests(unittest.TestCase):
         self.assertTrue(page.plots[2].isHidden())
         texts = [label.text() for label in page.graphs_page.findChildren(QLabel)]
         self.assertEqual([text for text in texts if text.startswith(('Recebidos', 'RX '))], [])
+
+    def test_zero_imu_button_sits_beside_reset_and_zeroes_the_readouts(self):
+        """The button needs a live reading and shows 0 degrees on all three axes."""
+        page = self.screen()
+        page.show_page('graphs')
+        page.show()
+        row = page.reset_button.parentWidget().layout()
+        buttons = []
+        for index in range(row.count()):
+            layout = row.itemAt(index).layout()
+            if layout is not None and layout.indexOf(page.reset_button) >= 0:
+                buttons = [layout.indexOf(page.zero_imu_button), layout.indexOf(page.reset_button)]
+        self.assertEqual(buttons[1] - buttons[0], 1)
+        self.connect_stream()
+        page._refresh()
+        self.assertFalse(page.zero_imu_button.isEnabled())
+        self.transport.notify(frame(0, imu=True, pitch=-15, roll=25, yaw=40))
+        page._refresh()
+        self.assertTrue(page.zero_imu_button.isEnabled())
+        page.zero_imu_button.click()
+        self.assertEqual([page.pitch_label.text(), page.roll_label.text(), page.yaw_label.text()],
+                         ['Pitch: +0°', 'Roll: +0°', 'Yaw: +0°'])
+        self.assertIn('referência', page.notice.text())
+        self.assertIn('zero no app', page.imu_label.text())
+        self.controller.capture.begin_recording()
+        page._refresh()
+        self.assertFalse(page.zero_imu_button.isEnabled())
+        self.assertEqual(page.imu_plot.wrap, 360)
+
+    def test_new_connection_drops_the_imu_reference(self):
+        """A reconnected DK restarts its orientation, so the old reference is invalid."""
+        self.connect_stream()
+        self.transport.notify(frame(0, imu=True, pitch=-15, roll=25, yaw=40))
+        self.controller.capture.zero_imu()
+        self.controller.disconnect()
+        self.settle()
+        self.connect_stream()
+        self.assertIsNone(self.controller.capture.snapshot().imu_reference)
+
+    def test_imu_plot_breaks_the_trace_at_the_wrap(self):
+        """No vertical stroke crosses the chart when an angle passes +/-180 degrees."""
+        plot = OrcWaveform('IMU', 50, color='#16834a', amplitude=180)
+        self.addCleanup(plot.close)
+        plot.wrap = 360
+        plot.resize(600, 240)
+        for count in (200, 2000):
+            plot.rate = count // 5
+            plot.set_series((('Yaw', '#16834a', (170.0,) * (count // 2) + (-170.0,) * (count // 2)),))
+            image = plot.grab().toImage()
+            middle = range(image.height() // 2 - 30, image.height() // 2 + 30)
+            drawn = [(x, y) for y in middle for x in range(60, image.width() - 20)
+                     if image.pixelColor(x, y).name() == '#16834a']
+            self.assertEqual(drawn, [], f'{count} samples')
 
     def test_reset_disconnects_between_finding_and_resetting_the_dk(self):
         """The session ends only once the probe is found, and before the reset."""

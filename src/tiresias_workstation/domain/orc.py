@@ -63,7 +63,8 @@ class OrcPacket:
         mic: Forty signed PCM8 microphone samples at the profile rate.
         semg: Interleaved signed PCM12 (ECO) or PCM16 (Precision) values,
             or ``None`` when future sEMG acquisition is inactive.
-        pitch: Integer degrees, or ``None`` for unavailable IMU data.
+        pitch: Integer degrees, or ``None`` for unavailable IMU data. Packets
+            kept by the capture are relative to the user's IMU zero, if set.
         roll: Integer degrees, or ``None`` for unavailable IMU data.
         imu_age_ms: Age of the IMU reading in milliseconds.
         imu_new: Whether the packet carries a newly acquired IMU reading.
@@ -154,6 +155,8 @@ class OrcSnapshot:
         bitrate_bps: Accepted ORC payload bits in the last second, excluding
             BLE/USB framing and retransmissions; compressed sizes are counted.
         raw_bitrate_bps: The same packets before LZ4 (bit-packed, uncompressed).
+        imu_reference: DK ``(pitch, roll, yaw)`` in degrees currently shown as
+            zero, or ``None`` when the angles are the DK's own.
     """
 
     mic: tuple[float, ...]
@@ -171,6 +174,7 @@ class OrcSnapshot:
     recording_rate_hz: int = 2000
     bitrate_bps: float = 0.0
     raw_bitrate_bps: float = 0.0
+    imu_reference: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)

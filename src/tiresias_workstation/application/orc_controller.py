@@ -416,6 +416,8 @@ class OrcController(QObject):
             epoch = self._epoch
             self._address = address
         self.capture.reset_stream(version=self._wire_version())
+        # A reconnected DK may have rebooted, which restarts its orientation.
+        self.capture.clear_imu_reference()
         try:
             await self._transport.connect(address, lambda lost: self._lost(epoch),
                                           timeout=90.0 if self._usb else self._connection_timeout)
