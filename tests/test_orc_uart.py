@@ -14,11 +14,15 @@ from PySide6.QtWidgets import QApplication
 
 from helpers.qt_app import qt_app
 from tiresias_workstation.adapters.orc_protocol import (
-    DIAG_V1, decode_orc_diag, decode_orc_packet, decode_orc_sensor_config, encode_orc_sensor_config, unpack_bits,
+    DIAG_V1, ORC_CONTROL_UUID, decode_orc_diag, decode_orc_packet, decode_orc_sensor_config,
+    encode_orc_sensor_config, unpack_bits,
 )
 from tiresias_workstation.application.orc_capture import OrcCapture
 from tiresias_workstation.domain.orc import OrcSensorConfig
-from tiresias_workstation.adapters.orc_uart import HELLO, MAGIC, UART_MAX_PAYLOAD, OrcUartTransport
+from tiresias_workstation.adapters.orc_uart import (
+    CMD_CONTROL_READ, CMD_CONTROL_WRITE, HELLO, LINK_STATS_INTERVAL_S, MAGIC, UART_MAX_PAYLOAD, OrcUartTransport,
+    _ResponseTimeout,
+)
 from tiresias_workstation.adapters.orc_usb import HEADER, FrameDecoder, encode_frame
 from tiresias_workstation.presentation.orc_status_panel import (
     ERROR, IDLE, OK, ROW_NAMES, WARN, OrcStatusPanel, evaluate_diag,
@@ -236,6 +240,98 @@ class StatusRulesTest(unittest.TestCase):
         before = decode_orc_diag(diag_bytes())
         after = dataclasses.replace(before, rx_errors=3)
         self.assertEqual(evaluate_diag(after, 0.1, True, before)[0].level, WARN)
+
+
+def control_state(streaming: bool) -> bytes:
+    """Return a CONTROL_READ value (20 bytes after the status) with the streaming flag."""
+    return bytes((1, 3, 0, 1 if streaming else 0, 6, 20)) + bytes(14)
+
+
+class UartStartRecoveryTest(unittest.IsolatedAsyncioTestCase):
+    """A lost START answer must not leave the DK streaming while the PC ignores it."""
+
+    def transport(self, script):
+        """Return a ready transport whose requests are answered by ``script``.
+
+        ``script`` maps each call, in order, to a result: ``"timeout"`` raises the
+        transport's response timeout, bytes are returned as the response value.
+        """
+        transport = OrcUartTransport()
+        transport._ready = True
+        transport._address = "COM7"
+        calls = []
+        answers = iter(script)
+
+        async def fake_exchange(kind, payload=b"", *, timeout=3):
+            calls.append((kind, payload))
+            answer = next(answers)
+            if answer == "timeout":
+                raise _ResponseTimeout("lost")
+            return answer
+
+        transport._exchange = fake_exchange
+        return transport, calls
+
+    async def test_started_dk_is_accepted_when_only_the_answer_was_lost(self) -> None:
+        """If the DK reports it is streaming, START succeeds without sending it again."""
+        transport, calls = self.transport(["timeout", control_state(True)])
+        with self.assertLogs("tiresias_workstation.adapters.orc_uart", "WARNING") as logs:
+            await transport.write_characteristic(ORC_CONTROL_UUID, b"\x01", response=True)
+        self.assertEqual(calls, [(CMD_CONTROL_WRITE, b"\x01"), (CMD_CONTROL_READ, b"")])
+        self.assertTrue(any("already streaming" in line for line in logs.output))
+
+    async def test_start_is_resent_when_the_dk_is_still_stopped(self) -> None:
+        """A START that never arrived is sent again; it is idempotent in the firmware."""
+        transport, calls = self.transport(["timeout", control_state(False), b""])
+        await transport.write_characteristic(ORC_CONTROL_UUID, b"\x01", response=True)
+        self.assertEqual([kind for kind, _ in calls], [CMD_CONTROL_WRITE, CMD_CONTROL_READ, CMD_CONTROL_WRITE])
+
+    async def test_state_query_lost_too_still_retries(self) -> None:
+        """When the state query is also lost, the next attempt resends START."""
+        transport, calls = self.transport(["timeout", "timeout", b""])
+        await transport.write_characteristic(ORC_CONTROL_UUID, b"\x01", response=True)
+        self.assertEqual([kind for kind, _ in calls], [CMD_CONTROL_WRITE, CMD_CONTROL_READ, CMD_CONTROL_WRITE])
+
+    async def test_gives_up_after_three_attempts(self) -> None:
+        """A DK that never answers still fails, after a bounded number of tries."""
+        transport, calls = self.transport(["timeout", control_state(False)] * 3)
+        with self.assertRaises(_ResponseTimeout):
+            await transport.write_characteristic(ORC_CONTROL_UUID, b"\x01", response=True)
+        self.assertEqual(sum(kind == CMD_CONTROL_WRITE for kind, _ in calls), 3)
+
+    async def test_stop_is_not_retried(self) -> None:
+        """STOP on an idle DK starts a new session, so its timeout is reported as before."""
+        transport, calls = self.transport(["timeout"])
+        with self.assertRaises(_ResponseTimeout):
+            await transport.write_characteristic(ORC_CONTROL_UUID, b"\x02", response=True)
+        self.assertEqual(calls, [(CMD_CONTROL_WRITE, b"\x02")])
+
+
+class UartLinkStatsTest(unittest.TestCase):
+    """Link quality is written to the diagnostics log at a fixed interval."""
+
+    def test_stats_line_has_pc_and_dk_counters(self) -> None:
+        """The line combines PC-side frame/response counters with the DK's DIAG counters."""
+        transport = OrcUartTransport()
+        transport._address = "COM7"
+        transport._frames_ok = 1200
+        transport._decoder.corrupt = 4
+        transport.missed_responses = 2
+        transport.last_diag = diag_bytes(tx=900, txd=3, rx=55, rxe=1)
+        line = transport.link_stats_line()
+        for text in ("COM7", "frames_ok=1200", "corrupt=4", "responses_missed=2",
+                     "dk_tx_frames=900", "dk_tx_dropped=3", "dk_rx_frames=55", "dk_rx_errors=1"):
+            self.assertIn(text, line)
+
+    def test_logged_once_per_interval(self) -> None:
+        """Calls inside the interval are silent; the next one after it logs again."""
+        transport = OrcUartTransport()
+        logger = "tiresias_workstation.adapters.orc_uart"
+        with self.assertLogs(logger, "INFO") as logs:
+            transport._maybe_log_stats(100.0)
+            transport._maybe_log_stats(105.0)
+            transport._maybe_log_stats(100.0 + LINK_STATS_INTERVAL_S)
+        self.assertEqual(len(logs.output), 2)
 
 
 class StatusPanelLayoutTest(unittest.TestCase):

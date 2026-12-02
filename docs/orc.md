@@ -396,6 +396,19 @@ Windows com `%LOCALAPPDATA%\ORC-workstation`):
   `STALL` com a pilha de todas as threads, e depois `RECOVERED` com a duração.
 - `orc_crash.log`: pilhas em crash nativo, ou quando a tela não volta em 3 s.
 
+No modo UART, o log também recebe a cada 10 s uma linha `UART link` com a
+qualidade do link: quadros válidos e corrompidos e respostas perdidas do lado do
+PC, e quadros enviados e descartados e erros de recepção do lado do DK (vindos do
+DIAG).
+
+**START com resposta perdida (01/12/2026).** Um byte descartado na VCOM pode
+perder a resposta ao START depois que o DK já começou a transmitir. Antes, a
+workstation tratava isso como falha e descartava todos os pacotes, e os gráficos
+pareciam travados. Agora, se a resposta não chega em 3 s, ela lê o estado do DK
+(`CONTROL_READ`, 2 s): se ele já transmite, o Play segue normalmente; se não, o
+START é reenviado (idempotente no firmware), até 3 tentativas. Cada caso vai para
+o log. O STOP não é reenviado, porque num DK parado ele abre uma nova sessão.
+
 Depois de reproduzir um travamento, feche o app e envie os dois arquivos.
 Detalhes em `docs/architecture.md` ("Field diagnostics").
 

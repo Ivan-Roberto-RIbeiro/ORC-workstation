@@ -26,6 +26,7 @@ from PySide6.QtSerialPort import QSerialPortInfo
 
 from tiresias_workstation.adapters.orc_protocol import (
     ORC_CONFIG_KEY, ORC_CONTROL_UUID, ORC_DIAG_KEY, ORC_FEATURES_UUID, ORC_SETTINGS_UUID, ORC_TELEMETRY_UUID,
+    decode_orc_diag,
 )
 from tiresias_workstation.adapters.orc_usb import _RETIRING, FrameDecoder, _SerialWorker, encode_frame
 from tiresias_workstation.domain.devices import DiscoveredDevice
@@ -58,6 +59,13 @@ PING_INTERVAL_S = 1.0
 # corrupted response (one dropped VCOM byte) only fails that request; the link is
 # declared lost after this long without ANY valid frame from the DK.
 LINK_TIMEOUT_S = 4.0
+# START is idempotent in the firmware (sensor_hub_start returns 0 when running), so a
+# START whose answer was lost is checked with CONTROL_READ and resent at most this often.
+START_ATTEMPTS = 3
+# Timeout in seconds of the CONTROL_READ that checks whether a lost START took effect.
+START_CHECK_TIMEOUT_S = 2.0
+# Seconds between link-quality lines in the diagnostics log while connected.
+LINK_STATS_INTERVAL_S = 10.0
 # Zephyr errno values returned as negative status by the DK.
 _EBUSY, _EINVAL, _ENOTSUP = 16, 22, 134
 
@@ -112,6 +120,8 @@ class OrcUartTransport:
         self.last_diag = b""
         self._rx_lock = Lock()
         self._rx_traffic: deque[tuple[float, int]] = deque(maxlen=4096)
+        self._frames_ok = 0
+        self._stats_logged: float | None = None
 
     def link_rx_bytes_per_s(self) -> float:
         """Return bytes received from the DK in the last second (all frames, CRC included).
@@ -164,6 +174,8 @@ class OrcUartTransport:
         self._closing = False
         self.last_diag = b""
         self.missed_responses = 0
+        self._frames_ok = 0
+        self._stats_logged = None
         self._last_frame = time.monotonic()
         self._opened = self._loop.create_future()
         self._thread = QThread()
@@ -214,6 +226,7 @@ class OrcUartTransport:
                 return
             with self._batch_lock:
                 pending = self._batch_scheduled
+            self._maybe_log_stats(time.monotonic())
             silent = time.monotonic() - self._last_frame
             if not pending and silent > LINK_TIMEOUT_S:
                 self._event("error", f"O DK parou de enviar quadros pela UART há {silent:.1f} s "
@@ -261,6 +274,7 @@ class OrcUartTransport:
             frames = self._decoder.feed(data)
             if frames:
                 self._last_frame = time.monotonic()
+                self._frames_ok += len(frames)
             if self._decoder.corrupt != corrupt_before and self._callback and self._ready:
                 # Counted as Invalid by the capture, like the USB gateway path.
                 self._callback(b"")
@@ -349,7 +363,74 @@ class OrcUartTransport:
         if characteristic_uuid != ORC_CONTROL_UUID or not (
                 value in (b"\x01", b"\x02") or len(value) == 2 and value[0] == 3):
             raise ValueError("Comando UART não suportado.")
+        if value == b"\x01":
+            await self._start_with_recovery()
+            return
         await self._exchange(CMD_CONTROL_WRITE, value)
+
+    async def _start_with_recovery(self) -> None:
+        """Send START and recover when only its answer was lost on the VCOM.
+
+        A dropped byte can lose the DK's answer after the DK already started.
+        Reporting that as a failure left the DK streaming while the controller
+        ignored every packet, which looked like a frozen screen. After a timeout
+        the DK's state is read: if it streams, START succeeded; otherwise START is
+        sent again (idempotent in the firmware), at most ``START_ATTEMPTS`` times.
+        STOP is not retried: on an idle DK it opens a new session.
+
+        Raises:
+            _ResponseTimeout: If no attempt was answered and the DK never reported streaming.
+        """
+        last_error: _ResponseTimeout | None = None
+        for attempt in range(1, START_ATTEMPTS + 1):
+            try:
+                await self._exchange(CMD_CONTROL_WRITE, b"\x01")
+            except _ResponseTimeout as error:
+                last_error = error
+                _LOG.warning("START answer lost on %s (attempt %d/%d); asking the DK for its state",
+                             self._address, attempt, START_ATTEMPTS)
+            else:
+                if attempt > 1:
+                    _LOG.warning("START confirmed on attempt %d/%d", attempt, START_ATTEMPTS)
+                return
+            try:
+                state = await self._exchange(CMD_CONTROL_READ, timeout=START_CHECK_TIMEOUT_S)
+            except _ResponseTimeout:
+                _LOG.warning("DK state query also unanswered on %s", self._address)
+                continue
+            if len(state) >= 4 and state[3] == 1:
+                _LOG.warning("DK already streaming although the START answer was lost; continuing")
+                return
+        raise last_error
+
+    def link_stats_line(self) -> str:
+        """Describe link quality from both ends for the diagnostics log.
+
+        Returns:
+            PC-side counters (valid and corrupt frames, unanswered requests, receive
+            rate in bytes per second) and, when a DIAG was received, the DK's own
+            counters (frames sent and dropped, host frames received and rejected).
+        """
+        line = (f"UART link {self._address}: frames_ok={self._frames_ok} corrupt={self._decoder.corrupt} "
+                f"responses_missed={self.missed_responses} rx={self.link_rx_bytes_per_s():.0f} B/s")
+        if self.last_diag:
+            try:
+                diag = decode_orc_diag(self.last_diag)
+            except ValueError as error:
+                return f"{line} | DIAG unreadable: {error}"
+            line += (f" | dk_tx_frames={diag.tx_frames} dk_tx_dropped={diag.tx_dropped} "
+                     f"dk_rx_frames={diag.rx_frames} dk_rx_errors={diag.rx_errors}")
+        return line
+
+    def _maybe_log_stats(self, now: float) -> None:
+        """Write :meth:`link_stats_line` once per ``LINK_STATS_INTERVAL_S`` seconds.
+
+        Args:
+            now: Current ``time.monotonic()`` value in seconds.
+        """
+        if self._stats_logged is None or now - self._stats_logged >= LINK_STATS_INTERVAL_S:
+            self._stats_logged = now
+            _LOG.info("%s", self.link_stats_line())
 
     async def read_characteristic(self, characteristic_uuid: str) -> bytes:
         """Read control, button state, settings or the latest DIAG through the DK."""

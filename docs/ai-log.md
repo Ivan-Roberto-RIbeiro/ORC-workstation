@@ -1,5 +1,46 @@
 # Registro de intervenções de IA
 
+## 2026-12-01: START UART com resposta perdida e qualidade do link no log
+
+**Objetivo.** O usuário reproduziu o "travamento" com o DK (modo UART, COM7).
+O `orc_diag.log` da sessão (21:32 a 21:34) mostrou que não houve travamento de
+thread (nenhum `STALL`) nem queda de link: às 21:34:26, 1 s após um Stop, o Play
+falhou porque a resposta ao comando START (0x03 com valor 0x01) não chegou em
+3 s. Pedido: corrigir e registrar a qualidade do link.
+
+**Causa provável (por leitura de código, sem medição no DK).** O
+`sensor_hub_start()` do firmware é idempotente e não bloqueia por muito tempo;
+o `control_lock` só é retido brevemente por bloco. A workstation já previa perda
+de resposta por byte descartado na VCOM. Se o DK executou o START e só a resposta
+se perdeu, o controller ficava com `_receiving=False` e descartava todos os
+pacotes: gráficos parados, aparência de travamento. Não confirmado: o log da
+sessão não registrava qualidade do link.
+
+| Arquivo | Alteração |
+|---|---|
+| `adapters/orc_uart.py` | `_start_with_recovery`: após timeout do START, `CONTROL_READ` verifica se o DK transmite; se não, reenvia o START; `link_stats_line` e `_maybe_log_stats` (chamado pelo keepalive) |
+| `tests/test_orc_uart.py` | 7 testes novos (recuperação do START e estatísticas) |
+| `docs/orc.md` | Comportamento descrito |
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| START sem resposta | falha imediata (3 s) | consulta o estado (2 s) e reenvia; até 3 tentativas (no pior caso cerca de 15 s) | DK transmitindo enquanto o PC ignorava os pacotes |
+| STOP sem resposta | falha | falha (inalterado) | STOP num DK parado abre nova sessão |
+| Qualidade do link UART no log | não registrada | linha `UART link` a cada 10 s: quadros válidos e corrompidos, respostas perdidas, taxa de recepção (B/s), e do DK `tx_frames`, `tx_dropped`, `rx_frames`, `rx_errors` | Confirmar ou descartar perda de bytes |
+
+**Bibliotecas.** Sem dependência nova. **Impacto entre projetos.** Nenhuma
+alteração no firmware (`C:\orc-test-mode` só foi lido: `uart_link.c`,
+`sensor_hub.c`, `board_audio.c`); o protocolo é o mesmo.
+
+**Verificações (Windows, offscreen).** Com o comportamento antigo, 4 dos 5 testes
+de START falham (o do STOP passa nos dois, como esperado); com a correção, os 29
+testes de `test_orc_uart` passam. `compileall` OK; `unittest discover -s tests`
+rodado 2 vezes: 305 testes OK em cada (165 e 174 s); `git diff --check` OK.
+
+**Limitações e pendências.** Sem teste com o DK. A causa das perdas na VCOM (e
+das quedas intermitentes da primeira sessão, sem log) segue desconhecida; a
+próxima sessão deve trazer as linhas `UART link` para isso.
+
 ## 2026-12-01: Investigação de travamento com o DK e registro de diagnóstico
 
 **Objetivo.** O usuário relatou, em teste com o DK: ao dar Play a tela travou e o
