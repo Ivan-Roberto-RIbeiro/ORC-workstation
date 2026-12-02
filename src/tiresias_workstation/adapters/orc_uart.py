@@ -14,6 +14,7 @@ stops the stream and reads the sensor configuration before reporting success.
 
 import asyncio
 from collections import deque
+import logging
 from collections.abc import Callable
 import secrets
 import struct
@@ -28,6 +29,8 @@ from tiresias_workstation.adapters.orc_protocol import (
 )
 from tiresias_workstation.adapters.orc_usb import _RETIRING, FrameDecoder, _SerialWorker, encode_frame
 from tiresias_workstation.domain.devices import DiscoveredDevice
+
+_LOG = logging.getLogger(__name__)
 
 MAGIC = b"OUT1"
 HELLO = b"ORC-UART\x02"
@@ -291,6 +294,8 @@ class OrcUartTransport:
         if kind == "opened" and not self._opened.done():
             self._opened.set_result(None)
         elif kind == "error":
+            # The reason otherwise only reaches pending requests and is lost.
+            _LOG.warning("UART link error on %s: %s", self._address, value)
             error = ConnectionError(str(value))
             if not self._opened.done():
                 self._opened.set_exception(error)

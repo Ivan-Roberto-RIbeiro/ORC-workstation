@@ -6,6 +6,7 @@ from pathlib import Path
 import random
 import struct
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -15,6 +16,7 @@ import lz4.block
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox
 
+from helpers.qt_app import qt_app
 from tiresias_workstation.adapters.orc_protocol import (
     HEADER, HEADER_YAW, IMU_YAW, ORC_CONTROL_UUID, ORC_SERVICE_UUID, ORC_TELEMETRY_UUID, decode_orc_packet,
 )
@@ -379,7 +381,7 @@ class OrcQtTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Share the offscreen Qt application used by the existing suite."""
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
 
     def setUp(self):
         """Create an idle worker and isolate recording settings from the user."""
@@ -448,6 +450,29 @@ class OrcQtTests(unittest.TestCase):
         self.controller.scan()
         self.settle()
         self.assertEqual([d.address for d in found[0]], ['orc'])
+
+    def test_idle_state_is_queued_before_busy_clears(self):
+        """Whoever sees busy == False already has the final state in the Qt queue.
+
+        A slow publish on the worker thread used to let the GUI process events
+        between the flag change and the queued snapshot, so screens (and the
+        shell's Connected flag) lagged one step behind.
+        """
+        seen = []
+        self.controller.state_changed.connect(seen.append)
+        original = self.controller._publish
+
+        def slow_publish():
+            if threading.current_thread() is not threading.main_thread():
+                time.sleep(0.05)
+            original()
+
+        self.controller._publish = slow_publish
+        self.assertTrue(self.controller.connect('orc'))
+        self.settle()
+        self.assertTrue(seen)
+        self.assertFalse(seen[-1].busy)
+        self.assertTrue(seen[-1].connected)
 
     def test_connect_start_stop_and_cleanup_order(self):
         """Use the ORC UUIDs and confirmed control writes on a worker."""

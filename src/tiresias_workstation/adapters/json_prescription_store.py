@@ -291,9 +291,11 @@ class JsonPrescriptionStore:
                 if self._path(artifact.artifact_id) != path:
                     raise ValueError("Artifact identifier must match its filename.")
                 artifacts.append(artifact)
-            except (KeyError, OSError, TypeError, ValueError):
+            except Exception:
                 # One damaged user file must not prevent the workstation from
                 # starting or make every other saved prescription unavailable.
+                # Broad on purpose: deep nesting raises RecursionError and huge
+                # numbers OverflowError, neither of which is a ValueError.
                 _LOGGER.warning(
                     "Ignoring invalid generated prescription %s",
                     path,

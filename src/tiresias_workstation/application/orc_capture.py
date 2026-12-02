@@ -7,7 +7,7 @@ long acquisition does not grow the GUI event queue or recording RAM forever.
 
 from collections import deque
 from dataclasses import replace
-import math
+import logging
 from pathlib import Path
 import struct
 from tempfile import SpooledTemporaryFile
@@ -21,44 +21,239 @@ from tiresias_workstation.domain.orc import (
 )
 from tiresias_workstation.domain.orientation import relative_angles, wrap_degrees
 
+_LOG = logging.getLogger(__name__)
+
 RECORD_STRUCT = struct.Struct("<HHBhhhH40b60h")
 # Wire v6 take: fixed header, then mic_n native int16 and semg_n native int16 (L - R only).
 RECORD6_HEAD = struct.Struct("<HHBhhhHBB")
 
 
-def _interpolate_series_1d(knots_x: list[float], knots_y: list[float],
-                           total_len: int, valid_end: int, *, circular: bool = False) -> list[float]:
-    """Connect measured (x, y) knots with straight lines across [knots_x[0], valid_end].
+# Samples processed per step when interpolating, bounding temporary memory to a
+# few tens of megabytes whatever the recording length.
+_INTERP_CHUNK = 1 << 20
+
+
+def _wrap_degrees_array(np, angles):
+    """Vectorized :func:`wrap_degrees`: same comparisons and the same single +/-360 step."""
+    return np.where(angles > 180, angles - 360, np.where(angles < -180, angles + 360, angles))
+
+
+def _interpolate_series(np, knots_x, knots_y, total_len: int, valid_end: int, *, circular: bool = False):
+    """Connect measured (x, y) knots with straight lines across ``[knots_x[0], valid_end]``.
+
+    Samples before the first knot, and after ``max(last knot, valid_end)``, stay
+    NaN. Between the last knot and ``valid_end`` the last value is held. Each
+    output value uses the same float64 operations, in the same order, as the
+    earlier per-sample loop, so saved files are identical.
 
     Args:
+        np: The NumPy module (imported lazily by the caller).
+        knots_x: Increasing sample positions of the measured values (may be fractional).
+        knots_y: Measured values at ``knots_x``.
+        total_len: Length of the output in samples.
+        valid_end: Last sample index that the final measurement still covers.
         circular: Treat values as angles in degrees and cross +/-180 by the short arc.
+
+    Returns:
+        float64 array of ``total_len`` samples.
     """
-    out = [float("nan")] * total_len
-    if not knots_x or total_len <= 0:
+    out = np.full(total_len, np.nan)
+    if len(knots_x) == 0 or total_len <= 0:
         return out
-    first_x = max(0, int(knots_x[0]))
-    last_x = min(total_len - 1, max(int(knots_x[-1]), valid_end))
-    if len(knots_x) == 1:
-        val = float(knots_y[0])
-        for idx in range(first_x, last_x + 1):
-            out[idx] = val
+    kx = np.asarray(knots_x, dtype=np.float64)
+    ky = np.asarray(knots_y, dtype=np.float64)
+    first_x = max(0, int(kx[0]))
+    last_x = min(total_len - 1, max(int(kx[-1]), valid_end))
+    if last_x < first_x:
         return out
-    seg = 0
-    num_seg = len(knots_x) - 1
-    for idx in range(first_x, last_x + 1):
-        while seg < num_seg - 1 and idx > knots_x[seg + 1]:
-            seg += 1
-        x0, x1 = knots_x[seg], knots_x[seg + 1]
-        y0, y1 = knots_y[seg], knots_y[seg + 1]
-        if idx <= x0 or x1 <= x0:
-            out[idx] = y0
-        elif idx >= x1:
-            out[idx] = y1
-        else:
-            delta = wrap_degrees(y1 - y0) if circular else y1 - y0
+    if len(kx) == 1:
+        out[first_x:last_x + 1] = float(ky[0])
+        return out
+    num_seg = len(kx) - 1
+    for chunk_start in range(first_x, last_x + 1, _INTERP_CHUNK):
+        idx = np.arange(chunk_start, min(last_x + 1, chunk_start + _INTERP_CHUNK), dtype=np.float64)
+        # Segment whose right knot is the first one >= idx (the last segment past the end).
+        seg = np.minimum(np.searchsorted(kx[1:], idx, side="left"), num_seg - 1)
+        x0, x1, y0, y1 = kx[seg], kx[seg + 1], ky[seg], ky[seg + 1]
+        delta = y1 - y0
+        if circular:
+            delta = _wrap_degrees_array(np, delta)
+        with np.errstate(divide="ignore", invalid="ignore"):
             value = y0 + delta * ((idx - x0) / (x1 - x0))
-            out[idx] = wrap_degrees(value) if circular else value
+        if circular:
+            value = _wrap_degrees_array(np, value)
+        out[chunk_start:chunk_start + len(idx)] = np.where(
+            (idx <= x0) | (x1 <= x0), y0, np.where(idx >= x1, y1, value))
     return out
+
+
+def _parse_records(np, raw_bytes: bytes, layout: "OrcLayout | None", mic_block: int, semg_pairs: int):
+    """Decode stored take records into per-record arrays.
+
+    Args:
+        np: The NumPy module.
+        raw_bytes: Concatenated ``RECORD_STRUCT`` (v4/v5) or v6 records.
+        layout: v6 layout of the take, or ``None`` for v4/v5.
+        mic_block: Microphone samples per block.
+        semg_pairs: sEMG samples per channel per block.
+
+    Returns:
+        ``(missing, flags, angles_int, mic, semg)`` where ``angles_int`` has shape
+        ``(records, 3)``, ``mic`` ``(records, mic_block)`` and ``semg``
+        ``(records, 2, semg_pairs)``. A trailing incomplete record is ignored.
+
+    Raises:
+        ValueError: If v6 records do not all have the layout's block sizes.
+    """
+    head = [("missing", "<u2"), ("emg_gap", "<u2"), ("flags", "u1"),
+            ("pitch", "<i2"), ("roll", "<i2"), ("yaw", "<i2"), ("age", "<u2")]
+    if layout is None:
+        dtype = np.dtype(head + [("mic", "i1", (40,)), ("semg", "<i2", (60,))])
+        records = np.frombuffer(raw_bytes, dtype=dtype, count=len(raw_bytes) // dtype.itemsize)
+        semg = np.stack((records["semg"][:, 0:2 * semg_pairs:2], records["semg"][:, 1:2 * semg_pairs:2]), axis=1)
+        mic = records["mic"]
+    else:
+        dtype = np.dtype(head + [("mic_n", "u1"), ("semg_n", "u1"),
+                                 ("mic", "<i2", (mic_block,)), ("semg", "<i2", (semg_pairs,))])
+        records = np.frombuffer(raw_bytes, dtype=dtype, count=len(raw_bytes) // dtype.itemsize)
+        # Every record of one take is written with the same layout; anything else
+        # would make the fixed-size view above misread the data.
+        if len(records) and (np.any(records["mic_n"] != mic_block) or np.any(records["semg_n"] != semg_pairs)):
+            raise ValueError("The recording mixes block sizes and cannot be saved as .mat; save it as WAV.")
+        mic = records["mic"]
+        # v6 carries one sEMG channel (L - R); the second column stays zero as before.
+        semg = np.stack((records["semg"], np.zeros_like(records["semg"])), axis=1)
+    angles = np.stack((records["pitch"], records["roll"], records["yaw"]), axis=1)
+    return records["missing"].astype(np.int64), records["flags"], angles, mic, semg
+
+
+def build_mat_payload(raw_bytes: bytes, *, version: int, mic_rate: int, layout: "OrcLayout | None",
+                      reference: tuple[int, int, int] | None) -> dict:
+    """Build the variables of a synchronized ``.mat`` file from a stored take.
+
+    Lost blocks (``missing``) become zero microphone samples and NaN raw sensor
+    values. IMU angles and sEMG are resampled to the microphone rate with
+    straight lines between measurements; IMU angles cross +/-180 by the short arc.
+
+    Args:
+        raw_bytes: The take's block records.
+        version: Wire version of a v4/v5 take (selects ECO or PRECISION rates).
+        mic_rate: Microphone sample rate in Hz.
+        layout: v6 layout, or ``None`` for v4/v5.
+        reference: DK angles in degrees that read as zero in this take, if any.
+
+    Returns:
+        Mapping of MATLAB variable names to NumPy arrays and scalars.
+
+    Raises:
+        ValueError: If v6 records do not match the layout's block sizes.
+    """
+    import numpy as np
+
+    if layout is not None:
+        semg_rate, semg_pairs, block_ms = layout.semg_rate_hz, layout.semg_samples, layout.block_ms
+        mic_block = layout.mic_samples
+    else:
+        semg_rate = 2500 if version == 5 else 1500
+        semg_pairs = 25 if version == 5 else 30
+        block_ms = 10 if version == 5 else 20
+        mic_block = MIC_SAMPLES
+    missing, flags, angles_int, mic, semg = _parse_records(np, raw_bytes, layout, mic_block, semg_pairs)
+    # Each record is preceded by its lost blocks; this is the record's own block index.
+    block_of_record = np.cumsum(missing + 1) - 1
+    blocks = int(block_of_record[-1]) + 1 if len(block_of_record) else 0
+    sample_start = block_of_record * mic_block
+    total_mic = blocks * mic_block
+
+    mic_blocks = np.zeros((blocks, mic_block), dtype=np.int16 if layout is not None else np.int8)
+    mic_blocks[block_of_record] = mic
+    mic_col = mic_blocks.reshape(-1, 1)
+
+    has_emg = (flags & 1).astype(bool)
+    imu_valid = (flags & 2).astype(bool)
+    imu_new = (flags & 4).astype(bool)
+    has_yaw = (flags & 8).astype(bool)
+    angles = angles_int.astype(np.float64)
+    angles[~imu_valid, :] = np.nan
+    angles[~has_yaw, 2] = np.nan
+
+    imu_raw = np.full((blocks, 3), np.nan)
+    imu_raw[block_of_record] = angles
+    imu_cols = []
+    for axis in range(3):
+        finite = np.isfinite(angles[:, axis])
+        if finite.any():
+            first, last = int(np.argmax(finite)), int(len(finite) - 1 - np.argmax(finite[::-1]))
+            # A new reading starts a knot; the first valid reading always does.
+            knot = finite & imu_new
+            knot[first] = True
+            column = _interpolate_series(np, sample_start[knot].astype(np.float64), angles[knot, axis],
+                                         total_mic, int(sample_start[last]) + mic_block - 1, circular=True)
+        else:
+            column = np.full(total_mic, np.nan)
+        imu_cols.append(column.astype(np.float32).reshape(-1, 1))
+
+    semg_raw = np.full((blocks, 2, semg_pairs), np.nan)
+    semg_raw[block_of_record[has_emg]] = semg[has_emg]
+    semg_cols = []
+    emg_records = np.flatnonzero(has_emg)
+    if len(emg_records):
+        starts = sample_start[emg_records]
+        positions = (starts[:, None] + np.arange(semg_pairs)[None, :] * (mic_block / semg_pairs)).reshape(-1)
+        valid_end = int(starts[-1]) + mic_block - 1
+    for ch in range(2):
+        if len(emg_records):
+            values = semg[emg_records, ch, :].astype(np.float64).reshape(-1)
+            column = _interpolate_series(np, positions, values, total_mic, valid_end)
+        else:
+            column = np.full(total_mic, np.nan)
+        semg_cols.append(column.astype(np.float32).reshape(-1, 1))
+
+    imu_block_raw = imu_raw.astype(np.float32)
+    imu_block_interp = imu_block_raw.copy()
+    for axis in range(3):
+        finite_blocks = np.flatnonzero(np.isfinite(imu_raw[:, axis]))
+        if len(finite_blocks):
+            imu_block_interp[:, axis] = _interpolate_series(
+                np, finite_blocks.astype(np.float64), imu_raw[finite_blocks, axis], blocks,
+                int(finite_blocks[-1]), circular=True).astype(np.float32)
+
+    t_s = (np.arange(total_mic, dtype=np.float64) / mic_rate).reshape(-1, 1)
+    mic_name = f"mic_pcm{layout.mic_bits}" if layout is not None else "mic_pcm8"
+    data_aligned = np.hstack((
+        t_s.astype(np.float32), mic_col.astype(np.float32), semg_cols[0], semg_cols[1],
+        imu_cols[0], imu_cols[1], imu_cols[2],
+    ))
+    semg_flat = semg_raw.transpose(1, 0, 2).reshape(2, -1)
+    return {
+        "profile": "UART_V6" if layout is not None else "PRECISION" if version == 5 else "ECO",
+        "mic_rate_hz": int(mic_rate),
+        "semg_rate_hz": int(semg_rate),
+        "imu_rate_hz": int(layout.imu_rate_hz if layout is not None else IMU_RATE_HZ),
+        "imu_block_rate_hz": int(1000 // block_ms),
+        "mic_bits": int(layout.mic_bits if layout is not None else 8),
+        "semg_bits": int(layout.semg_bits if layout is not None else 16 if version == 5 else 12),
+        "block_ms": int(block_ms),
+        "mic_group_delay_ms": 44,
+        "column_names": np.asarray(
+            ["t_s", mic_name, "semg_ch1", "semg_ch2", "pitch_deg", "roll_deg", "yaw_deg"], dtype=object),
+        "t_s": t_s,
+        mic_name: mic_col,
+        "semg_ch1": semg_cols[0],
+        "semg_ch2": semg_cols[1],
+        "pitch_deg": imu_cols[0],
+        "roll_deg": imu_cols[1],
+        "yaw_deg": imu_cols[2],
+        "imu_angles_deg": np.hstack(imu_cols),
+        "data_aligned": data_aligned,
+        "imu_block_t_s": (np.arange(blocks, dtype=np.float64) * (block_ms / 1000.0)).reshape(-1, 1),
+        "imu_block_deg": imu_block_interp,
+        "imu_block_raw_deg": imu_block_raw,
+        "semg_t_s": (np.arange(blocks * semg_pairs, dtype=np.float64) / semg_rate).reshape(-1, 1),
+        "semg_raw": np.column_stack((semg_flat[0].astype(np.float32), semg_flat[1].astype(np.float32))),
+        # DK (pitch, roll, yaw) that reads as zero in this take; empty without a zero.
+        "imu_reference_deg": np.asarray(reference or (), dtype=np.int16).reshape(1, -1),
+    }
 
 
 class OrcCapture:
@@ -183,6 +378,8 @@ class OrcCapture:
                 self._packet = None
                 if self._recording:
                     self._recording = False
+                    # Silent for the user until now; the log records why the take ended.
+                    _LOG.warning("recording stopped: wire layout changed to %s", packet.layout)
             max_gap = 5000 // packet.block_ms
             mic_n = len(packet.mic)
             previous = self._packet
@@ -340,11 +537,21 @@ class OrcCapture:
             self._recording_layout = self._layout
             self._recording_reference = self._imu_reference
             self._recording = True
+            rate, version, layout = self._mic_rate, self._version, self._layout
+        _LOG.info("recording started: v%d mic %d Hz layout=%s", version, rate, layout)
 
-    def stop_recording(self) -> None:
-        """Freeze the current take without discarding it."""
+    def stop_recording(self, *, reason: str = "") -> None:
+        """Freeze the current take without discarding it.
+
+        Args:
+            reason: Why the take ends, written to the diagnostics log only when a
+                take was actually running.
+        """
         with self._lock:
-            self._recording = False
+            was_recording, self._recording = self._recording, False
+            recorded = self._recorded
+        if was_recording:
+            _LOG.info("recording stopped: %s (%d samples)", reason or "unspecified", recorded)
 
     def discard_recording(self) -> None:
         """Explicitly discard a stopped take after a user's decision."""
@@ -406,8 +613,12 @@ class OrcCapture:
             path: Destination .mat file chosen by the user.
 
         Raises:
-            ValueError: If the recording is active or empty.
+            ValueError: If the recording is active or empty, or its v6 blocks do
+                not all match the take's layout.
             OSError: If opening/writing the destination fails; the take is kept.
+
+        The arrays are built with NumPy (see :func:`build_mat_payload`), so a
+        20-minute take no longer needs a Python object per sample.
         """
         with self._lock:
             if self._saving or self._recording or not self._recorded:
@@ -417,142 +628,14 @@ class OrcCapture:
             mic_rate = self._recording_rate
             layout = self._recording_layout
             reference = self._recording_reference
-        if layout is not None:
-            semg_rate, semg_pairs, block_ms = layout.semg_rate_hz, layout.semg_samples, layout.block_ms
-            mic_block = layout.mic_samples
-        else:
-            semg_rate = 2500 if version == 5 else 1500
-            semg_pairs = 25 if version == 5 else 30
-            block_ms = 10 if version == 5 else 20
-            mic_block = MIC_SAMPLES
         try:
-            import numpy as np
             from scipy.io import savemat
 
             self._blocks.seek(0)
-            raw_bytes = self._blocks.read()
-            mic_samples: list[int] = []
-            imu_raw_blocks: list[tuple[float, float, float]] = []
-            imu_knots_x: tuple[list[float], list[float], list[float]] = ([], [], [])
-            imu_knots_y: tuple[list[float], list[float], list[float]] = ([], [], [])
-            imu_valid_end = [-1, -1, -1]
-            semg_ch_raw: tuple[list[float], list[float]] = ([], [])
-            semg_knots_x: tuple[list[float], list[float]] = ([], [])
-            semg_knots_y: tuple[list[float], list[float]] = ([], [])
-            semg_valid_end = -1
-            block_index = 0
-            for missing, flags, pitch, roll, yaw, mic, semg in self._iter_records(raw_bytes, layout):
-                for _ in range(missing):
-                    mic_samples.extend((0,) * mic_block)
-                    imu_raw_blocks.append((float("nan"), float("nan"), float("nan")))
-                    semg_ch_raw[0].extend([float("nan")] * semg_pairs)
-                    semg_ch_raw[1].extend([float("nan")] * semg_pairs)
-                    block_index += 1
-                sample_start = block_index * mic_block
-                mic_samples.extend(mic)
-                has_emg = bool(flags & 1)
-                imu_valid = bool(flags & 2)
-                imu_new = bool(flags & 4)
-                has_yaw = bool(flags & 8)
-                angles = (
-                    float(pitch) if imu_valid else float("nan"),
-                    float(roll) if imu_valid else float("nan"),
-                    float(yaw) if (imu_valid and has_yaw) else float("nan"),
-                )
-                imu_raw_blocks.append(angles)
-                for axis, val in enumerate(angles):
-                    if math.isfinite(val):
-                        if imu_new or not imu_knots_x[axis]:
-                            imu_knots_x[axis].append(float(sample_start))
-                            imu_knots_y[axis].append(val)
-                        imu_valid_end[axis] = sample_start + mic_block - 1
-                if has_emg:
-                    active = semg[:semg_pairs * 2]
-                    for ch in range(2):
-                        vals = active[ch::2]
-                        semg_ch_raw[ch].extend(float(v) for v in vals)
-                        for idx, v in enumerate(vals):
-                            pos = sample_start + idx * (mic_block / semg_pairs)
-                            semg_knots_x[ch].append(pos)
-                            semg_knots_y[ch].append(float(v))
-                    semg_valid_end = sample_start + mic_block - 1
-                else:
-                    semg_ch_raw[0].extend([float("nan")] * semg_pairs)
-                    semg_ch_raw[1].extend([float("nan")] * semg_pairs)
-                block_index += 1
-
-            total_mic = len(mic_samples)
-            t_s = (np.arange(total_mic, dtype=np.float64) / mic_rate).reshape(-1, 1)
-            mic_col = np.asarray(mic_samples, dtype=np.int16 if layout is not None else np.int8).reshape(-1, 1)
-            mic_name = f"mic_pcm{layout.mic_bits}" if layout is not None else "mic_pcm8"
-            imu_cols = [
-                np.asarray(
-                    _interpolate_series_1d(imu_knots_x[a], imu_knots_y[a], total_mic, imu_valid_end[a],
-                                           circular=True),
-                    dtype=np.float32,
-                ).reshape(-1, 1)
-                for a in range(3)
-            ]
-            semg_cols = [
-                np.asarray(
-                    _interpolate_series_1d(semg_knots_x[ch], semg_knots_y[ch], total_mic, semg_valid_end),
-                    dtype=np.float32,
-                ).reshape(-1, 1)
-                for ch in range(2)
-            ]
-            imu_block_raw = np.asarray(imu_raw_blocks, dtype=np.float32).reshape(-1, 3)
-            imu_block_interp = imu_block_raw.copy()
-            for axis in range(3):
-                bx = [float(i) for i, row in enumerate(imu_raw_blocks) if math.isfinite(row[axis])]
-                by = [float(row[axis]) for row in imu_raw_blocks if math.isfinite(row[axis])]
-                if bx:
-                    imu_block_interp[:, axis] = np.asarray(
-                        _interpolate_series_1d(bx, by, len(imu_raw_blocks), int(bx[-1]), circular=True),
-                        dtype=np.float32,
-                    )
-            data_aligned = np.hstack((
-                t_s.astype(np.float32),
-                mic_col.astype(np.float32),
-                semg_cols[0],
-                semg_cols[1],
-                imu_cols[0],
-                imu_cols[1],
-                imu_cols[2],
-            ))
-            payload = {
-                "profile": "UART_V6" if layout is not None else "PRECISION" if version == 5 else "ECO",
-                "mic_rate_hz": int(mic_rate),
-                "semg_rate_hz": int(semg_rate),
-                "imu_rate_hz": int(layout.imu_rate_hz if layout is not None else IMU_RATE_HZ),
-                "imu_block_rate_hz": int(1000 // block_ms),
-                "mic_bits": int(layout.mic_bits if layout is not None else 8),
-                "semg_bits": int(layout.semg_bits if layout is not None else 16 if version == 5 else 12),
-                "block_ms": int(block_ms),
-                "mic_group_delay_ms": 44,
-                "column_names": np.asarray(
-                    ["t_s", mic_name, "semg_ch1", "semg_ch2", "pitch_deg", "roll_deg", "yaw_deg"],
-                    dtype=object,
-                ),
-                "t_s": t_s,
-                mic_name: mic_col,
-                "semg_ch1": semg_cols[0],
-                "semg_ch2": semg_cols[1],
-                "pitch_deg": imu_cols[0],
-                "roll_deg": imu_cols[1],
-                "yaw_deg": imu_cols[2],
-                "imu_angles_deg": np.hstack(imu_cols),
-                "data_aligned": data_aligned,
-                "imu_block_t_s": (np.arange(len(imu_raw_blocks), dtype=np.float64) * (block_ms / 1000.0)).reshape(-1, 1),
-                "imu_block_deg": imu_block_interp,
-                "imu_block_raw_deg": imu_block_raw,
-                "semg_t_s": (np.arange(len(semg_ch_raw[0]), dtype=np.float64) / semg_rate).reshape(-1, 1),
-                "semg_raw": np.column_stack((
-                    np.asarray(semg_ch_raw[0], dtype=np.float32),
-                    np.asarray(semg_ch_raw[1], dtype=np.float32),
-                )),
-            }
-            # DK (pitch, roll, yaw) that reads as zero in this take; empty without a zero.
-            payload["imu_reference_deg"] = np.asarray(reference or (), dtype=np.int16).reshape(1, -1)
+            # The take is frozen (_saving blocks new writes), so reading it without
+            # the lock keeps BLE ingestion and Qt snapshots live during the save.
+            payload = build_mat_payload(self._blocks.read(), version=version, mic_rate=mic_rate,
+                                        layout=layout, reference=reference)
             # Same guarantee as save_wav: the previous .mat survives any write error.
             with atomic_destination(Path(path)) as temporary:
                 with open(temporary, "wb") as output:
@@ -563,29 +646,6 @@ class OrcCapture:
             self._blocks.seek(0, 2)
             with self._lock:
                 self._saving = False
-
-    @staticmethod
-    def _iter_records(raw_bytes: bytes, layout: OrcLayout | None):
-        """Yield (missing, flags, pitch, roll, yaw, mic, semg interleaved 2 ch) per stored block."""
-        if layout is None:
-            end = len(raw_bytes) - (len(raw_bytes) % RECORD_STRUCT.size)
-            for offset in range(0, end, RECORD_STRUCT.size):
-                unpacked = RECORD_STRUCT.unpack_from(raw_bytes, offset)
-                missing, _emg_gap, flags, pitch, roll, yaw, _age = unpacked[:7]
-                yield missing, flags, pitch, roll, yaw, unpacked[7:47], unpacked[47:107]
-            return
-        offset = 0
-        while offset + RECORD6_HEAD.size <= len(raw_bytes):
-            missing, _emg_gap, flags, pitch, roll, yaw, _age, mic_n, semg_n = RECORD6_HEAD.unpack_from(
-                raw_bytes, offset)
-            offset += RECORD6_HEAD.size
-            size = 2 * (mic_n + semg_n)
-            if offset + size > len(raw_bytes):
-                return
-            values = struct.unpack_from(f"<{mic_n + semg_n}h", raw_bytes, offset)
-            offset += size
-            semg = tuple(v for sample in values[mic_n:] for v in (sample, 0))
-            yield missing, flags, pitch, roll, yaw, values[:mic_n], semg
 
     def set_listening(self, enabled: bool) -> None:
         """Enable playback buffering and clear stale samples on transitions."""

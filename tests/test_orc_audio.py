@@ -9,6 +9,7 @@ from PySide6.QtCore import QByteArray, QObject, Signal
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QtAudio
 from PySide6.QtWidgets import QApplication
 
+from helpers.qt_app import qt_app
 from tiresias_workstation.presentation.orc_audio_backend import QtAudioBackend as OrcAudio, PcmEncoder
 
 
@@ -149,7 +150,7 @@ class AudioSinkTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
 
     def setUp(self):
         self.device = FakeDevice()

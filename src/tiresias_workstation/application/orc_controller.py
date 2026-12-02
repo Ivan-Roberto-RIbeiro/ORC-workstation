@@ -7,6 +7,7 @@ queue. Construction does not scan or connect to any Bluetooth device.
 
 import asyncio
 from collections.abc import Callable
+import logging
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ import time
 
 from PySide6.QtCore import QObject, Signal
 
+from tiresias_workstation import diagnostics
 from tiresias_workstation.adapters.bleak_adapter import BleakDeviceTransport
 from tiresias_workstation.adapters.orc_jlink import JLinkBoardReset
 from tiresias_workstation.adapters.orc_protocol import (
@@ -25,6 +27,8 @@ from tiresias_workstation.adapters.orc_protocol import (
 from tiresias_workstation.application.orc_capture import OrcCapture
 from tiresias_workstation.domain.devices import BoardReset, DeviceTransport
 from tiresias_workstation.domain.orc import OrcDiag, OrcFeatures, OrcSensorConfig, OrcSettings
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +294,9 @@ class OrcController(QObject):
 
     async def _perform_locked(self, operation: str, value) -> None:
         """Execute one operation on the owner loop and always release its slot."""
+        started = time.monotonic()
+        _LOG.info("operation %s started (%s)", operation,
+                  "UART" if self._uart else "USB" if self._usb else "BLE")
         try:
             if operation in ("scan", "connect", "auto_connect_uart"):
                 from tiresias_workstation.adapters.orc_uart import OrcUartTransport
@@ -342,7 +349,7 @@ class OrcController(QObject):
                 await self._transport.write_characteristic(ORC_CONTROL_UUID, b"\x02", response=True)
                 with self._lock:
                     self._receiving = self._streaming = False
-                self.capture.stop_recording()
+                self.capture.stop_recording(reason="stream stopped")
             elif operation == "disconnect":
                 await self._disconnect()
             elif operation == "reset":
@@ -386,13 +393,19 @@ class OrcController(QObject):
                 if not self._closed:
                     self.saved.emit(str(value))
         except Exception as error:
+            _LOG.warning("operation %s failed after %.2f s: %r", operation, time.monotonic() - started, error)
             if not self._closed:
                 self.error.emit(str(error))
+        else:
+            _LOG.info("operation %s finished in %.2f s", operation, time.monotonic() - started)
         finally:
             with self._lock:
                 self._busy = False
                 self._operation = ""
-            self._publish()
+                # Queue the idle snapshot before releasing the lock: whoever then
+                # reads status.busy == False finds that snapshot already posted,
+                # instead of processing events one step too early.
+                self._publish()
 
     async def _reset_board(self) -> None:
         """Find the probe, release the session, then reset off the owner loop."""
@@ -535,6 +548,8 @@ class OrcController(QObject):
         with self._lock:
             if epoch != self._epoch:
                 return
+            _LOG.warning("link closed or lost: address=%s streaming=%s operation=%s",
+                         self._address, self._streaming, self._operation or "-")
             self._epoch += 1
             self._address = None
             self._connected = self._streaming = self._receiving = False
@@ -549,7 +564,7 @@ class OrcController(QObject):
             self._diag = None
             self._diag_updated = 0.0
             self._diag_error = ""
-        self.capture.stop_recording()
+        self.capture.stop_recording(reason="link closed or lost")
         self.capture.set_listening(False)
         self._publish()
 
@@ -581,10 +596,12 @@ class OrcController(QObject):
         except Exception as error:
             self.capture.reject()
             if not isinstance(error, ValueError):
-                self.capture.stop_recording()
+                self.capture.stop_recording(reason=f"packet handling error: {error!r}")
             now = time.monotonic()
             if now - self._last_error >= 1:
                 self._last_error = now
+                _LOG.warning("packet rejected (%d bytes): %r", len(data), error,
+                             exc_info=not isinstance(error, ValueError))
                 self.error.emit(f"ORC packet: {error}")
 
     async def _disconnect(self) -> None:
@@ -611,6 +628,7 @@ class OrcController(QObject):
         """Own the asyncio loop/transport and drain cancelled backend resources."""
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        diagnostics.watch_loop(self._loop, "orc-asyncio")
         try:
             self._transport = self._factory()
         except Exception as error:

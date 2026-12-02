@@ -9,6 +9,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QTimer, QObject, QProcess, Signal
 from PySide6.QtWidgets import QApplication
 
+from helpers.qt_app import qt_app
 from tiresias_workstation.presentation.orc_audio import OrcAudio
 from tiresias_workstation.presentation.orc_audio_worker import AudioWorker
 
@@ -19,7 +20,7 @@ class ProcessChecks:
     @classmethod
     def setUpClass(cls):
         """Share the suite's offscreen GUI, without opening audio hardware."""
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
 
     def make_audio(self, mode):
         """Create a short-deadline supervisor that can only launch the fake child."""
@@ -231,7 +232,7 @@ class AudioWorkerTests(unittest.TestCase):
 
     def setUp(self):
         """Inject a fake backend and collect framed worker output."""
-        self.app = QApplication.instance() or QApplication([])
+        self.app = qt_app()
         self.events = []
         self.worker = AudioWorker(backend_factory=FakeBackend, send=self.events.append)
         self.addCleanup(self.worker._pump.stop)
@@ -279,7 +280,7 @@ class NativeLaunchFailureTests(unittest.TestCase):
 
     def test_failed_to_start_releases_process_without_waiting(self):
         """Handle errorOccurred in Starting followed by NotRunning, without finished."""
-        app = QApplication.instance() or QApplication([])
+        app = qt_app()
         audio = OrcAudio(worker_command=(str(Path(__file__).parent / "missing-audio-helper.exe"),))
         errors = []
         audio.failed.connect(errors.append)

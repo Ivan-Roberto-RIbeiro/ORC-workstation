@@ -17,6 +17,7 @@ import numpy as np
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QWidget
 
+from helpers.qt_app import qt_app
 from tiresias_workstation.application.default_prescriptions import (
     create_default_prescription_services,
 )
@@ -36,7 +37,7 @@ class OrcDashboardTestCase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
         apply_light_theme(cls.app)
 
     def setUp(self):

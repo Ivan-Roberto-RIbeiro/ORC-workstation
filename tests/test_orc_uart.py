@@ -12,6 +12,7 @@ import zlib
 import lz4.block
 from PySide6.QtWidgets import QApplication
 
+from helpers.qt_app import qt_app
 from tiresias_workstation.adapters.orc_protocol import (
     DIAG_V1, decode_orc_diag, decode_orc_packet, decode_orc_sensor_config, encode_orc_sensor_config, unpack_bits,
 )
@@ -243,7 +244,7 @@ class StatusPanelLayoutTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         """Share one Qt application, as required before building widgets."""
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
 
     def cells(self, panel: OrcStatusPanel) -> dict[str, tuple[int, int]]:
         """Map each visible row name to its (grid row, grid column)."""

@@ -715,7 +715,7 @@ class OrcScreen(QWidget):
         """Start/stop a take with Save/Discard/Cancel protection for earlier data."""
         snapshot = self.controller.capture.snapshot()
         if snapshot.recording:
-            self.controller.capture.stop_recording()
+            self.controller.capture.stop_recording(reason="user pressed Stop recording")
             self.webcam_recorder.stop_take()
             self._save()
         else:
@@ -1143,7 +1143,7 @@ class OrcScreen(QWidget):
         if self.controller.status.operation == "save":
             self._close_after_save = True
             return False
-        self.controller.capture.stop_recording()
+        self.controller.capture.stop_recording(reason="window closing")
         self.webcam_recorder.stop_take()
         if not self.controller.capture.snapshot().unsaved:
             return True

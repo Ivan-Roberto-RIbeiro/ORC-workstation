@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 import uuid
 
 from tiresias_workstation.adapters.library_store import LibraryStore, content_sha256, value_sha256
@@ -14,6 +15,8 @@ from tiresias_workstation.domain.library import (
 )
 
 COMPILER_VERSION = "tiresias-sigma-5.23-v1"
+# Mirrors the limit enforced by LibraryEntry.
+MAX_NAME_LENGTH = 100
 
 
 class FittingLibrary:
@@ -148,9 +151,19 @@ class FittingLibrary:
                 return
             except KeyError:
                 pass
-            audio = self.save("audiograms", artifact.name + " audiogram", artifact.target.audiogram)
-            target = self.save("targets", artifact.name + " target", artifact.target,
-                               sources=(self.reference(audio),), provenance="Imported legacy target")
+            if len(artifact.name) > MAX_NAME_LENGTH:
+                short = _fit_name(artifact.name, "")
+                artifact = replace(artifact, name=short,
+                                   prescription=replace(artifact.prescription, display_name=short))
+            # Stable identities derived from the legacy id make a retried import
+            # reuse the pieces an interrupted one already saved instead of copying them.
+            tag = hashlib.sha256(artifact.artifact_id.encode("utf-8")).hexdigest()[:16]
+            audio = self._legacy_part(
+                "audiograms", f"legacy-{tag}-audiogram", _fit_name(artifact.name, " audiogram"),
+                artifact.target.audiogram, (), "Imported legacy audiogram")
+            target = self._legacy_part(
+                "targets", f"legacy-{tag}-target", _fit_name(artifact.name, " target"),
+                artifact.target, (self.reference(audio),), "Imported legacy target")
             calibration = self.get("calibrations", "eval-detector")
             compiled = CompiledDspPrescription(artifact, calibration.value, COMPILER_VERSION,
                                                DSP_PARAMETER_CONTRACT_CRC32)
@@ -159,6 +172,44 @@ class FittingLibrary:
                                  provenance="Imported legacy generated prescription")
             self.store.save(entry)
             self.store.mark_imported(artifact.artifact_id)
+
+    def _legacy_part(self, kind: str, item_id: str, name: str, value,
+                     sources: tuple[SourceReference, ...], provenance: str) -> LibraryEntry:
+        """Return the imported object with ``item_id``, saving it only if it is missing.
+
+        Args:
+            kind: Library kind of the object.
+            item_id: Identity derived from the legacy artifact.
+            name: Display name, already within the length limit.
+            value: Object value taken from the legacy artifact.
+            sources: Source references required by ``kind``.
+            provenance: Text recorded on a newly created object.
+
+        Returns:
+            The existing object from an earlier attempt, or the one just saved.
+        """
+        try:
+            return self.get(kind, item_id)
+        except KeyError:
+            pass
+        entry = LibraryEntry(item_id, name, kind, value, sources, provenance=provenance)
+        self.store.save(entry)
+        return entry
+
+
+def _fit_name(base: str, suffix: str) -> str:
+    """Shorten ``base`` so that ``base + suffix`` fits the library name limit.
+
+    Args:
+        base: Original display name.
+        suffix: Text appended to it, such as ``" audiogram"``.
+
+    Returns:
+        A name of at most ``MAX_NAME_LENGTH`` characters ending in ``suffix``.
+    """
+    room = MAX_NAME_LENGTH - len(suffix)
+    trimmed = base if len(base) <= room else base[: room - 1].rstrip() + "…"
+    return trimmed + suffix
 
 
 class LibraryPrescriptionCatalog:

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from tests.test_generated_prescriptions import ZeroGainRule
+from helpers.qt_app import qt_app
 from tiresias_workstation.adapters.json_prescription_store import (
     JsonPrescriptionStore,
 )
@@ -35,7 +36,7 @@ class AudiogramFittingScreenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Create one offscreen-compatible Qt application."""
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
         apply_light_theme(cls.app)
 
     def setUp(self):

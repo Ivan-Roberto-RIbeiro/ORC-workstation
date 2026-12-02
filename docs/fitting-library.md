@@ -139,10 +139,20 @@ Under the application's existing `generated-prescriptions` data directory,
 `library/` contains separate `audiograms/`, `targets/`, `calibrations/`,
 `compiled/`, and `outputs/` JSON collections. Custom file replacement is atomic;
 packaged references do not depend on a sibling Eval checkout. Invalid individual
-files are logged and excluded without hiding valid objects.
+files are logged and excluded without hiding valid objects. Since 2026-12-01 this
+covers every failure, including valid JSON that is not an object (`[]`, `null`),
+very deep nesting and numbers too large for a float; reading such a file with
+`get` raises `ValueError`. Each save writes its own uniquely named temporary file,
+so two application instances never share one.
 
 Existing generated-prescription files are imported once into linked audiogram,
 target and compiled objects. Their original bytes and legacy files are retained.
+The imported audiogram and target have identities derived from the legacy
+identifier (`legacy-<hash>-audiogram`, `legacy-<hash>-target`), so an import
+interrupted after saving them reuses them on the next start instead of creating
+copies. Derived names are shortened to fit the 100-character limit. An import
+that still fails is logged and retried at the next start; it no longer stops the
+application from opening.
 Migration markers prevent a deleted imported object from reappearing at the next
 startup. Legacy generation used the pinned Eval calibration, which is recorded
 on the imported compiled object.

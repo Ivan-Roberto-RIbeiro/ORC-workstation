@@ -1,5 +1,126 @@
 # Registro de intervenções de IA
 
+## 2026-12-01: Investigação de travamento com o DK e registro de diagnóstico
+
+**Objetivo.** O usuário relatou, em teste com o DK: ao dar Play a tela travou e o
+DK desconectou (continuou ligado); após reconectar, a gravação durou cerca de 3 s
+e a tela travou de novo, sem resposta. Pedido: investigar e, em seguida,
+adicionar registro de diagnóstico.
+
+**Evidências reunidas.** O app roda com `pythonw` e não deixava log. O único
+rastro foi `%TEMP%\orc_webcam.log`: a GUI ainda respondia às 20:59:45 e uma
+gravação de vídeo terminou sozinha 0,9 s depois de começar (a gravação dos
+sensores acabou sem clique). Simulação sem hardware (tela ORC real, gráficos
+visíveis, 50 pacotes/s por 70 s): coletas de lixo de no máximo 42 ms e atraso
+máximo de 29 ms na thread asyncio, com o coletor na thread da GUI; não reproduziu
+o travamento. A causa segue **desconhecida**; a simulação não cobre a porta
+serial real, a webcam ligada nem o desenho na placa de vídeo.
+
+| Arquivo | Alteração |
+|---|---|
+| `diagnostics.py` | Novo: log em `%LOCALAPPDATA%\ORC-workstation\orc_diag.log`, `faulthandler` em `orc_crash.log`, vigia de travamento por batimento (`gui`, `orc-asyncio`, `ble-asyncio`) com pilha de todas as threads, coletas de lixo lentas |
+| `main.py` | Instala o diagnóstico primeiro, batimento da GUI por `QTimer` de 500 ms, `sys.excepthook` para o log, linhas de início e fim |
+| `__init__.py` | `NullHandler` no logger do pacote |
+| `application/orc_controller.py` | Log de cada operação (início, duração, falha), queda de link, pacote rejeitado; registra o loop no vigia; estado final publicado ainda dentro do lock |
+| `application/ble_controller.py` | Registra o loop no vigia |
+| `application/orc_capture.py` | Log de início e fim de gravação com motivo, inclusive fim silencioso por mudança de layout v6; `stop_recording(reason=...)` |
+| `adapters/orc_uart.py`, `adapters/orc_usb.py` | Log do motivo da queda do link |
+| `presentation/orc_screen.py` | Passa o motivo ao parar a gravação |
+| `tests/test_diagnostics.py` | Novo; `tests/test_orc.py`: teste da corrida de publicação |
+| `docs/orc.md`, `docs/architecture.md` | Onde ficam os logs e o que contêm |
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Registro do app | nenhum | `orc_diag.log` (INFO+), girado acima de 5 MB | Travamentos sem rastro |
+| Limite para `STALL` | — | 2 s sem batimento (GUI a cada 0,5 s; loops asyncio a cada 0,5 s) | Capturar a pilha durante o travamento |
+| Despejo com GIL preso | — | `faulthandler` após 3 s sem retorno da GUI | Travamento em código nativo |
+| Coleta de lixo registrada | — | acima de 100 ms | Descartar ou confirmar a hipótese do coletor |
+| Publicação do estado final da operação | depois de liberar o lock | dentro do lock | Corrida: tela podia ver `busy=False` antes do estado final |
+
+**Corrida encontrada na verificação.** `test_reset_button_works_connected_or_not_and_releases_the_shell`
+falhou 1 vez em 2 suítes. Causa: o controller liberava `busy` e só depois
+postava o estado final; quem lia `busy=False` podia processar os eventos antes
+desse estado. Reproduzida de forma determinística com atraso de 50 ms na
+publicação (falha sempre) e corrigida (passa); teste permanente adicionado, que
+falha sem a correção. Não explica o travamento relatado (no app o loop de
+eventos entrega o estado logo depois).
+
+**Bibliotecas.** Só biblioteca padrão (`logging`, `faulthandler`, `gc`).
+**Impacto entre projetos.** Nenhum em firmware e gateway.
+
+**Verificações (Windows, offscreen).** Testes novos do diagnóstico falharam
+antes (módulo e parâmetro inexistentes) e passam; teste de fumaça do `main()`
+real com congelamento simulado de 3,5 s: `STALL gui` com pilhas, `RECOVERED gui
+after 4.0 s` e despejo no `orc_crash.log`. `compileall` OK; `unittest discover -s tests`
+rodado 3 vezes seguidas: 298 testes OK em cada (160 a 173 s); `git diff --check` OK.
+
+**Pendências.** O usuário deve reproduzir com o DK e enviar `orc_diag.log` e
+`orc_crash.log`. O registro não corrige o travamento.
+
+## 2026-12-01: Biblioteca robusta, `save_mat` vetorizado e coleta de lixo na thread da GUI
+
+**Objetivo.** Corrigir os itens 5 (app não abre com JSON de biblioteca
+inesperado) e 6 (`save_mat` lento e travando a tela) de
+`docs/test-campaign-2026-12-01.md`, e a causa do crash intermitente de
+`tests/test_orc.py` encontrado ao verificar esses itens.
+
+| Arquivo | Alteração |
+|---|---|
+| `adapters/library_store.py` | `get` converte qualquer arquivo inválido em `ValueError`; `list` ignora e registra qualquer falha por arquivo; `save` usa `atomic_destination` (temporário com nome único) |
+| `adapters/json_prescription_store.py` | `list` ignora qualquer falha por arquivo (inclui `RecursionError` e `OverflowError`) |
+| `application/fitting_library.py` | `import_legacy` usa identidades derivadas do id legado (`legacy-<hash>-audiogram/target`), reaproveita partes já salvas e encurta nomes para o limite de 100 caracteres |
+| `application/default_prescriptions.py` | Falha ao importar um legado é registrada e não impede a inicialização |
+| `application/orc_capture.py` | Novo `build_mat_payload` com NumPy; `save_mat` usa-o; removidos `_interpolate_series_1d` e `_iter_records` |
+| `presentation/gui_garbage_collector.py` | Novo `GuiGarbageCollector`: desliga a coleta automática e coleta pela thread da GUI |
+| `main.py` | Instala o coletor logo após criar a `QApplication` |
+| `tests/helpers/qt_app.py` | Novo; os 11 módulos de teste com Qt passam a criar a aplicação por ele |
+| `tests/helpers/orc_mat_reference.py` | Algoritmo anterior do `.mat`, só como referência |
+| `tests/test_library_robustness.py`, `test_orc_mat_builder.py`, `test_gui_garbage_collector.py` | Novos |
+| `docs/orc.md`, `docs/fitting-library.md`, `docs/architecture.md` | Comportamento descrito |
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Arquivo da biblioteca com `[]`, `null`, JSON muito aninhado ou número enorme | derrubava a abertura do app | ignorado e registrado no log | App não abria |
+| Falha ao importar prescrição legada | derrubava a abertura | registrada; nova tentativa no próximo início | Idem |
+| Importação legada interrompida | duplicava audiograma e alvo a cada tentativa | reaproveita as partes já salvas | Duplicatas |
+| Nome legado longo (+ " audiogram") | `ValueError` acima de 100 caracteres | encurtado com "…" | App não abria |
+| Arquivo temporário da biblioteca | `<id>.tmp` fixo | `.<id>.json.<8 hex>.tmp` | Duas instâncias se atrapalhavam |
+| `save_mat`, tomada sintética de 20 min v5 (4 kHz) | 75 s; maior pausa de outra thread 796 ms | 28 s (cerca de 22 s são a compressão zlib do `savemat`); pausa 86 ms | Lentidão e tela travada |
+| Conteúdo do `.mat` | — | idêntico | Teste dourado |
+| Coleta de ciclos do Python | automática, em qualquer thread | só na thread da GUI: geração jovem a cada 1 s se o limite for passado, completa a cada 30 s | Widgets destruídos por thread BLE/asyncio |
+
+**Causa do crash de `test_orc`.** Os testes deixavam `OrcController`,
+`OrcScreen` e cerca de 500 widgets presos em ciclos. O coletor de ciclos do
+Python rodava na thread `tiresias-orc-ble` e destruía widgets fora da thread
+da GUI: abort nativo ou travamento. Provas: módulo falhou 7 de 8 vezes com o
+coletor ligado e passou 8 de 8 com ele desligado; as únicas coletas fora da
+thread principal, nas rodadas com falha, foram nessa thread, logo antes do
+crash; o mesmo ocorria no código do commit d917a9e. Com o coletor na thread da
+GUI, o módulo passou 8 de 8 vezes. O mesmo risco existia no app (threads BLE,
+ORC e pool de cálculo).
+
+**Bibliotecas.** Sem dependência nova; NumPy e SciPy já presentes (versões do
+`.venv` não alteradas). **Impacto entre projetos.** Nenhum em firmware e
+gateway; formato do `.mat` e da biblioteca inalterados.
+
+**Verificações (Windows, offscreen).** Testes novos da biblioteca falharam no
+código antigo e passam; teste dourado compara o builder novo com o antigo em
+dezenas de tomadas (v4, v5, três layouts v6, lacunas, flags variadas) sem
+nenhuma diferença; `.mat` gravado pelo código do commit anterior e pelo novo:
+500 variáveis comparadas, 0 diferenças; duas mutações propositais no builder
+foram detectadas (38 e 44 falhas). O teste do coletor reproduziu antes o ciclo
+sendo destruído na thread secundária. `compileall` OK; `unittest discover -s tests`
+rodado 3 vezes seguidas: 290 testes OK em cada (175 a 182 s); `git diff --check` OK.
+
+**Limitações e pendências.** Medições de tempo feitas com dados sintéticos
+nesta máquina, sem gravação real. Stop/Disconnect continuam recusados durante o
+salvamento. Desligar a compressão do `.mat` reduziria a gravação para cerca de
+1 s, mas o arquivo passaria de 228 para 369 MiB (decisão do usuário, não
+aplicada). Com a coleta na thread da GUI, ciclos podem esperar até 1 s (ou 30 s,
+para os antigos) para serem liberados, e não são liberados enquanto a GUI
+estiver bloqueada. Item 3 (perfis DSP N6/N7) segue aberto, em estudo pelo
+usuário.
+
 ## 2026-12-01: Rótulos, campos decimais e entradas do Dashboard
 
 **Objetivo.** Corrigir os itens 4 (rótulos), 7 (idioma pt_BR) e 8 (metadados do

@@ -7,6 +7,7 @@ import unittest
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication
 
+from helpers.qt_app import qt_app
 from tiresias_workstation.adapters.bundled_prescriptions import N1_PRESCRIPTION
 from tiresias_workstation.application.ble_controller import BleController
 from tiresias_workstation.application.prescription_loader import (
@@ -118,7 +119,7 @@ class BleControllerTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
 
     def setUp(self):
         self.transport = FakeTransport()

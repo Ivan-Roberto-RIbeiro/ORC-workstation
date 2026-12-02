@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
 )
 
+from helpers.qt_app import qt_app
 from test_device_discovery_screen import FakeController
 from test_generated_prescriptions import N1_FREQUENCIES_HZ, N1_LEVELS_DB_HL
 from tiresias_workstation.presentation.fitting_library_screen import LibraryEditor
@@ -47,7 +48,7 @@ class PresentationThemeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Share one GUI application without accessing the Bluetooth adapter."""
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
 
     def setUp(self):
         """Start each scenario with an explicitly dark inherited palette."""

@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 from threading import RLock
 
+from tiresias_workstation.adapters.atomic_file import atomic_destination
 from tiresias_workstation.adapters.json_prescription_store import (
     artifact_from_dict, artifact_to_dict, target_from_dict, target_to_dict,
 )
@@ -121,20 +122,39 @@ class LibraryStore:
         return self.directory / kind / f"{item_id}.json"
 
     def get(self, kind: str, item_id: str) -> LibraryEntry:
-        """Read one default or user object, validating its file identity."""
+        """Read one default or user object, validating its file identity.
+
+        Raises:
+            KeyError: If no such object exists.
+            ValueError: If the file exists but is not a valid library object
+                (unreadable, wrong JSON shape, missing fields or out-of-range values).
+            OSError: If the file cannot be read.
+        """
         with self.lock:
             path = self._path(kind, item_id)
             if (kind, item_id) in self._defaults:
                 return self._defaults[kind, item_id]
             if not path.is_file():
                 raise KeyError(f"Missing {kind} object: {item_id}")
-            entry = entry_from_dict(json.loads(path.read_text(encoding="utf-8")))
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Library file must contain a JSON object.")
+                entry = entry_from_dict(data)
+            # A hand-edited or damaged file can fail in many ways; callers only
+            # need to know that this object is unusable, not which check broke.
+            except (KeyError, TypeError, AttributeError, OverflowError, RecursionError) as error:
+                raise ValueError(f"Invalid library object {path.name}: {error!r}") from error
             if entry.kind != kind or entry.item_id != item_id:
                 raise ValueError("Library identity does not match its filename.")
             return entry
 
     def list(self, kind: str) -> tuple[LibraryEntry, ...]:
-        """List references first and valid custom objects by display name."""
+        """List references first and valid custom objects by display name.
+
+        Files that cannot be read as library objects are skipped and logged, so
+        one bad file never hides the others or stops the application.
+        """
         with self.lock:
             if kind not in LIBRARY_KINDS:
                 raise ValueError("Unknown library kind.")
@@ -144,7 +164,8 @@ class LibraryStore:
                     continue
                 try:
                     entries.append(self.get(kind, path.stem))
-                except (ValueError, TypeError, KeyError, OSError):
+                # Deliberately broad: this runs while the main window starts.
+                except Exception:
                     _LOG.warning("Ignoring invalid library object %s", path, exc_info=True)
             return tuple(sorted(entries, key=lambda e: (not e.read_only, e.name.casefold(), e.item_id)))
 
@@ -155,9 +176,11 @@ class LibraryStore:
             if entry.read_only or (entry.kind, entry.item_id) in self._defaults:
                 raise ValueError("Reference objects are read-only. Duplicate to customize.")
             path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(entry_to_dict(entry), indent=2, allow_nan=False) + "\n", encoding="utf-8")
-            temporary.replace(path)
+            # A unique temporary name per save keeps two app instances from
+            # writing into the same half-finished file.
+            with atomic_destination(path) as temporary:
+                temporary.write_text(
+                    json.dumps(entry_to_dict(entry), indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     def was_imported(self, item_id: str) -> bool:
         """Remember migration even after a user deletes its compiled result."""

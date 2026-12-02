@@ -101,6 +101,14 @@ quanto ao salvar em **`.mat` (`Salvar (.mat / WAV)…`)**, onde `pitch_deg`, `ro
 e `semg_ch1`/`semg_ch2` são interpolados linearmente na mesma grade temporal `t_s` do microfone
 (`data_aligned` `[N × 7]`, além dos vetores nativos por bloco). Sem leitura inicial ou enquanto
 o sensor estiver ausente no fim do stream, permanecem `NaN` (nunca inventando linha zero).
+Desde 01/12/2026 essas variáveis são montadas por `build_mat_payload` (`application/orc_capture.py`)
+com NumPy, em vez de um laço Python por amostra; o conteúdo do arquivo é idêntico (teste
+`tests/test_orc_mat_builder.py` compara com o algoritmo anterior, guardado em
+`tests/helpers/orc_mat_reference.py`). Medido nesta máquina com uma tomada sintética de
+20 min em Precision v5 (4 kHz): 28 s em vez de 75 s, e a maior pausa de outra thread caiu de
+796 ms para 86 ms. Dos 28 s, cerca de 22 s são a compressão zlib do próprio `savemat`, que
+não foi alterada. Uma tomada v6 cujos blocos não batem com o layout é recusada ao salvar em `.mat`
+(continua possível salvar o WAV).
 Uma nova sessão limpa as curvas; STOP mantém o histórico identificado como
 último recebido. O atraso de grupo do filtro do microfone (`mic_group_delay_ms = 44`) é
 registrado nos metadados do `.mat`.
@@ -373,6 +381,23 @@ de teste antigo, regravar `C:\orc-test-mode`).
 
 Limite de quadro: a UART aceita payload de até 320 B (DK → PC, `UART_MAX_PAYLOAD` em `adapters/orc_uart.py`,
 igual ao `FRAME_MAX_PAYLOAD` do firmware); o gateway USB continua com 256 B.
+
+### Registro de travamentos e quedas — 01/12/2026
+
+A workstation grava em `%LOCALAPPDATA%\ORC-workstation` (abra pelo Executar do
+Windows com `%LOCALAPPDATA%\ORC-workstation`):
+
+- `orc_diag.log`: horário de cada operação (Connect, Play, Stop, Reset, Save) e
+  sua duração, cada queda de link com o motivo (por exemplo, UART sem quadros ou
+  fila de recepção estourada), início e fim de cada gravação com o motivo do fim
+  (Stop do usuário, link perdido, layout v6 alterado, erro de pacote), pacotes
+  rejeitados, exceções não tratadas e coletas de lixo acima de 100 ms. Se a tela
+  ou a thread asyncio do ORC ficar mais de 2 s sem responder, aparece uma linha
+  `STALL` com a pilha de todas as threads, e depois `RECOVERED` com a duração.
+- `orc_crash.log`: pilhas em crash nativo, ou quando a tela não volta em 3 s.
+
+Depois de reproduzir um travamento, feche o app e envie os dois arquivos.
+Detalhes em `docs/architecture.md` ("Field diagnostics").
 
 ## Shell dedicado ORC Workstation e slider de modo — 08/11/2026
 

@@ -15,6 +15,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
+from tiresias_workstation import diagnostics
 from tiresias_workstation.application.prescription_loader import PrescriptionLoader
 from tiresias_workstation.adapters.bleak_adapter import BleakDeviceTransport
 from tiresias_workstation.adapters.tiresias_protocol import TiresiasProtocolClient
@@ -339,6 +340,7 @@ class BleController(QObject):
         """Create, run, and finally drain the BLE thread's asyncio loop."""
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        diagnostics.watch_loop(loop, "ble-asyncio")
         try:
             transport = self._transport_factory()
         except BaseException as error:

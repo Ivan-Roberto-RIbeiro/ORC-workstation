@@ -1,5 +1,6 @@
 """Assemble the default prescription rules, mapping, and local catalogs."""
 
+import logging
 from pathlib import Path
 
 from tiresias_workstation.adapters.library_store import LibraryStore
@@ -21,6 +22,8 @@ from tiresias_workstation.application.prescription_workbench import (
 )
 from tiresias_workstation.domain.prescriptions import PrescriptionCatalog
 
+_LOG = logging.getLogger(__name__)
+
 
 def create_default_prescription_services(
     directory: Path,
@@ -36,7 +39,12 @@ def create_default_prescription_services(
     store = JsonPrescriptionStore(directory)
     library = FittingLibrary(LibraryStore(directory / "library"), (PyClarityCamfitRule(),))
     for artifact in store.list():
-        library.import_legacy(artifact)
+        try:
+            library.import_legacy(artifact)
+        # Startup must not depend on one old file; a failed import is retried
+        # at the next start because it is only marked done after it completes.
+        except Exception:
+            _LOG.warning("Could not import legacy prescription %s", artifact.artifact_id, exc_info=True)
     workbench = PrescriptionWorkbench(
         (PyClarityCamfitRule(),),
         SigmaDspMapper(),

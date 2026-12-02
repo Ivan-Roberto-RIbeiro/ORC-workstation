@@ -12,6 +12,7 @@ from unittest.mock import patch
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from helpers.qt_app import qt_app
 from tiresias_workstation.presentation.orc_webcam import OrcWebcamRecorder, _VideoFrameCanvas
 
 
@@ -21,7 +22,7 @@ class VideoFrameCanvasTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         """Share one Qt application, as required before building widgets."""
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
 
     def test_frame_is_displayed_mirrored_and_source_is_untouched(self) -> None:
         """A red left half appears on the right while the offered image stays as it was."""
@@ -75,7 +76,7 @@ class WebcamTakeLifecycleTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         """Share one Qt application, as required before building widgets."""
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
 
     def setUp(self) -> None:
         """Build a recorder with a fake QtMultimedia recorder and no camera."""

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QMessageBox, QTableWidgetItem
+from helpers.qt_app import qt_app
 from tiresias_workstation.adapters.library_store import LibraryStore
 from tiresias_workstation.application.fitting_library import FittingLibrary
 from tiresias_workstation.presentation.fitting_library_screen import FittingLibraryScreen, LibraryEditor
@@ -22,7 +23,7 @@ class LibraryScreenTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Use one application with the production light theme."""
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
         apply_light_theme(cls.app)
 
     def setUp(self):

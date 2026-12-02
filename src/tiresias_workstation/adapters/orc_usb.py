@@ -6,6 +6,7 @@ Opening the page does not enumerate ports, open USB, or start a BLE scan.
 """
 
 import asyncio
+import logging
 from collections.abc import Callable
 import secrets
 import struct
@@ -23,6 +24,7 @@ HEADER = struct.Struct("<4sBHH")
 MAX_PAYLOAD = 256
 # Retain an unusually slow native close until its thread exits; never destroy
 # a running QThread or freeze application shutdown waiting on a driver.
+_LOG = logging.getLogger(__name__)
 _RETIRING = set()
 
 
@@ -325,6 +327,8 @@ class OrcUsbTransport:
         if kind == "opened" and not self._opened.done():
             self._opened.set_result(None)
         elif kind == "error":
+            # The reason otherwise only reaches pending requests and is lost.
+            _LOG.warning("USB gateway link error on %s: %s", self._address, value)
             error = ConnectionError(str(value))
             if not self._opened.done():
                 self._opened.set_exception(error)

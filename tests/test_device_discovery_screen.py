@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
 )
 
+from helpers.qt_app import qt_app
 from tiresias_workstation.application.prescription_loader import (
     PrescriptionLoadProgress,
     PrescriptionLoadResult,
@@ -147,7 +148,7 @@ class DeviceDiscoveryScreenTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = qt_app()
         apply_light_theme(cls.app)
 
     def setUp(self):
