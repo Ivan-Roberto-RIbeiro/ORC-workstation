@@ -4,6 +4,7 @@ No serial port, Audio DK or GUI window is opened: frames are built in memory,
 ``evaluate_diag`` is a pure function and the status widget is never shown.
 """
 
+import asyncio
 import dataclasses
 import struct
 import unittest
@@ -20,7 +21,7 @@ from tiresias_workstation.adapters.orc_protocol import (
 from tiresias_workstation.application.orc_capture import OrcCapture
 from tiresias_workstation.domain.orc import OrcSensorConfig
 from tiresias_workstation.adapters.orc_uart import (
-    CMD_CONTROL_READ, CMD_CONTROL_WRITE, HELLO, LINK_STATS_INTERVAL_S, MAGIC, UART_MAX_PAYLOAD, OrcUartTransport,
+    CMD_CONTROL_READ, CMD_CONTROL_WRITE, CMD_PING, HELLO, LINK_STATS_INTERVAL_S, MAGIC, UART_MAX_PAYLOAD, OrcUartTransport,
     _ResponseTimeout,
 )
 from tiresias_workstation.adapters.orc_usb import HEADER, FrameDecoder, encode_frame
@@ -37,6 +38,12 @@ def diag_bytes(**overrides) -> bytes:
                   diff_last=-1600, diff_peak=8000, diff_sat=0, slab=0, tx=500, txd=0, rx=40, rxe=0)
     values.update(overrides)
     return DIAG_V1.pack(*values.values())
+
+
+def diag_v2_bytes(overrun=0, line=0, crc=0, fmt=0, ring=0, rx_bytes=0, **overrides) -> bytes:
+    """Pack a DIAG v2: the v1 layout with version 2 plus the six u32 host -> DK link counters."""
+    overrides.setdefault("version", 2)
+    return diag_bytes(**overrides) + struct.pack("<6I", overrun, line, crc, fmt, ring, rx_bytes)
 
 
 class UartFramingTest(unittest.TestCase):
@@ -188,13 +195,29 @@ class DiagDecodeTest(unittest.TestCase):
         self.assertFalse(diag.precision or diag.semg_simulated)
         self.assertEqual((diag.pitch, diag.roll, diag.yaw), (5, -3, 10))
         self.assertEqual(diag.wire_min, (880, 890))
-        self.assertAlmostEqual(diag.code_to_volts(2048), 1.8)
 
     def test_rejects_bad_size_version_and_range(self) -> None:
         """Reject truncated, future-version and out-of-range payloads."""
-        for data in (diag_bytes()[:-1], diag_bytes(version=2), diag_bytes(l_max=5000)):
+        for data in (diag_bytes()[:-1], diag_bytes(version=2), diag_bytes(version=3), diag_bytes(l_max=5000),
+                     diag_v2_bytes()[:-1], diag_v2_bytes(version=1), b""):
             with self.assertRaises(ValueError):
                 decode_orc_diag(data)
+
+    def test_v1_has_no_link_split(self) -> None:
+        """A v1 DIAG from older firmware leaves the v2 link counters unknown."""
+        diag = decode_orc_diag(diag_bytes(rxe=5))
+        self.assertEqual(diag.rx_errors, 5)
+        self.assertIsNone(diag.rx_overrun)
+        self.assertIsNone(diag.rx_bytes)
+
+    def test_v2_decodes_link_split(self) -> None:
+        """v2 keeps every v1 field and appends the host -> DK error split and byte count."""
+        diag = decode_orc_diag(diag_v2_bytes(overrun=3, line=1, crc=7, fmt=2, ring=0, rx_bytes=123_456, rxe=13))
+        self.assertTrue(diag.streaming)
+        self.assertEqual(diag.wire_min, (880, 890))
+        self.assertEqual(diag.rx_errors, 13)
+        self.assertEqual((diag.rx_overrun, diag.rx_line_other, diag.rx_crc_errors, diag.rx_format_errors,
+                          diag.rx_ring_overflow, diag.rx_bytes), (3, 1, 7, 2, 0, 123_456))
 
 
 class StatusRulesTest(unittest.TestCase):
@@ -209,17 +232,11 @@ class StatusRulesTest(unittest.TestCase):
     def test_healthy_stream(self) -> None:
         """All active sensors are OK and the unused channel is idle."""
         levels = self.levels()
-        self.assertEqual([levels[name] for name in ROW_NAMES[:-1]], [OK] * 6)
+        self.assertEqual([levels[name] for name in ROW_NAMES[:-1]], [OK] * 4)
         self.assertEqual(levels[ROW_NAMES[-1]], IDLE)
 
-    def test_wire_faults(self) -> None:
-        """Flag a rail-level, a grounded and a flat electrode wire."""
-        self.assertEqual(self.levels(l_max=2048)[ROW_NAMES[3]], ERROR)
-        self.assertEqual(self.levels(r_min=0, r_max=3, r_last=1)[ROW_NAMES[4]], WARN)
-        self.assertEqual(self.levels(l_min=900, l_max=901)[ROW_NAMES[3]], WARN)
-
     def test_semg_idle_while_stopped(self) -> None:
-        """Without Play the SAADC has no samples: idle, not an error."""
+        """Without Play the sEMG has no samples: idle, not an error."""
         levels = self.levels(flags=0b0110_1100, samples=0, l_last=0, l_min=0, l_max=0, r_last=0, r_min=0, r_max=0)
         self.assertEqual({levels[name] for name in ROW_NAMES[3:]}, {IDLE})
 
@@ -227,7 +244,15 @@ class StatusRulesTest(unittest.TestCase):
         """Flag missing IMU, mic silence and saturated L-R difference."""
         self.assertEqual(self.levels(flags=0b0001_1101)[ROW_NAMES[2]], ERROR)
         self.assertEqual(self.levels(peak=0, rms=0)[ROW_NAMES[1]], WARN)
-        self.assertEqual(self.levels(diff_sat=4)[ROW_NAMES[5]], WARN)
+        self.assertEqual(self.levels(diff_sat=4)[ROW_NAMES[3]], WARN)
+
+    def test_no_samples_message_tells_stalled_capture_from_stopped_timer(self) -> None:
+        """With the stream active, the running flag decides which fault is reported."""
+        empty = dict(samples=0, l_last=0, l_min=0, l_max=0, r_last=0, r_min=0, r_max=0)
+        for flags, text in ((0b0111_1101, "captura parou"), (0b0110_1101, "não iniciou")):
+            rows = evaluate_diag(decode_orc_diag(diag_bytes(flags=flags, **empty)), 0.1, True)
+            self.assertEqual(rows[3].level, ERROR)
+            self.assertIn(text, rows[3].detail)
 
     def test_stale_and_disconnected(self) -> None:
         """Stale DIAG is a link error; disconnected rows are idle."""
@@ -322,6 +347,59 @@ class UartLinkStatsTest(unittest.TestCase):
         for text in ("COM7", "frames_ok=1200", "corrupt=4", "responses_missed=2",
                      "dk_tx_frames=900", "dk_tx_dropped=3", "dk_rx_frames=55", "dk_rx_errors=1"):
             self.assertIn(text, line)
+        self.assertNotIn("dk_rx_overrun", line)
+
+    def test_stats_line_has_v2_link_split_and_pc_bytes(self) -> None:
+        """With DIAG v2 the line adds the DK's error split and bytes on both ends."""
+        transport = OrcUartTransport()
+        transport._address = "COM7"
+        transport.tx_bytes = 1300
+        transport.last_diag = diag_v2_bytes(overrun=4, line=1, crc=6, fmt=2, ring=0, rx_bytes=1250, rxe=13)
+        line = transport.link_stats_line()
+        for text in ("pc_tx_bytes=1300", "dk_rx_bytes=1250", "dk_rx_overrun=4", "dk_rx_line=1",
+                     "dk_rx_crc=6", "dk_rx_format=2", "dk_rx_ring=0", "dk_rx_errors=13"):
+            self.assertIn(text, line)
+
+    def test_stats_line_has_semg_capture_state(self) -> None:
+        """The log records whether the DK's sEMG capture is running and producing samples."""
+        transport = OrcUartTransport()
+        transport._address = "COM7"
+        transport.last_diag = diag_bytes(samples=0, adc_errors=2, drops=1)
+        line = transport.link_stats_line()
+        for text in ("dk_streaming=1", "semg_ready=1", "semg_running=1", "semg_samples=0",
+                     "semg_adc_errors=2", "semg_drops=1"):
+            self.assertIn(text, line)
+
+    def test_stats_line_has_semg_wire_range_and_saturation(self) -> None:
+        """The log shows whether a wire hits an ADC rail or only the amplified L - R clips."""
+        transport = OrcUartTransport()
+        transport._address = "COM7"
+        transport.last_diag = diag_bytes()
+        diag = decode_orc_diag(transport.last_diag)
+        line = transport.link_stats_line()
+        for text in (f"semg_wire_l={diag.wire_min[0]}..{diag.wire_max[0]}",
+                     f"semg_wire_r={diag.wire_min[1]}..{diag.wire_max[1]}",
+                     f"semg_diff_peak={diag.diff_peak}", f"semg_diff_saturated={diag.diff_saturated}"):
+            self.assertIn(text, line)
+
+    def test_exchange_counts_written_request_bytes(self) -> None:
+        """Every request frame handed to the serial worker adds its full size to tx_bytes."""
+        transport = OrcUartTransport()
+        written = []
+
+        class Worker:
+            class command:
+                emit = staticmethod(lambda message: written.append(message["data"]))
+
+        async def run() -> None:
+            transport._loop = asyncio.get_running_loop()
+            transport._worker = Worker()
+            with self.assertRaises(_ResponseTimeout):
+                await transport._exchange(CMD_PING, timeout=0.01)
+
+        asyncio.run(run())
+        self.assertEqual(transport.tx_bytes, len(written[0]))
+        self.assertEqual(transport.tx_bytes, 13)
 
     def test_logged_once_per_interval(self) -> None:
         """Calls inside the interval are silent; the next one after it logs again."""
@@ -359,10 +437,10 @@ class StatusPanelLayoutTest(unittest.TestCase):
         self.assertEqual(self.cells(panel), {ROW_NAMES[0]: (0, 0)})
 
     def test_active_rows_fill_two_columns(self) -> None:
-        """Six active rows fill three per column and the disabled channel is hidden."""
+        """Four active rows fill two per column and the disabled channel is hidden."""
         panel = OrcStatusPanel()
         panel.show_diag(decode_orc_diag(diag_bytes()), 0.1, True)
-        self.assertEqual(self.cells(panel), {name: (i % 3, i // 3) for i, name in enumerate(ROW_NAMES[:-1])})
+        self.assertEqual(self.cells(panel), {name: (i % 2, i // 2) for i, name in enumerate(ROW_NAMES[:-1])})
 
     def test_rows_reflow_and_faults_stay_visible(self) -> None:
         """Stopping the stream drops idle sEMG rows; an IMU error stays on screen."""

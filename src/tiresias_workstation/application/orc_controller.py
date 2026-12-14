@@ -20,13 +20,14 @@ from tiresias_workstation import diagnostics
 from tiresias_workstation.adapters.bleak_adapter import BleakDeviceTransport
 from tiresias_workstation.adapters.orc_jlink import JLinkBoardReset
 from tiresias_workstation.adapters.orc_protocol import (
-    ORC_CONFIG_KEY, ORC_CONTROL_UUID, ORC_DIAG_KEY, ORC_FEATURES_UUID, ORC_SERVICE_UUID, ORC_TELEMETRY_UUID,
-    ORC_SETTINGS_UUID, decode_orc_diag, decode_orc_features, decode_orc_packet,
-    decode_orc_sensor_config, decode_orc_settings, encode_orc_sensor_config, encode_orc_settings,
+    ORC_CONFIG_KEY, ORC_CONTROL_UUID, ORC_DIAG_KEY, ORC_FEATURES_UUID, ORC_SEMG_FILTER_KEY, ORC_SEMG_GATE_KEY, ORC_SERVICE_UUID,
+    ORC_SETTINGS_UUID, ORC_TELEMETRY_UUID, decode_orc_diag, decode_orc_features, decode_orc_packet,
+    decode_orc_semg_filter, decode_orc_semg_gate, decode_orc_sensor_config, decode_orc_settings, encode_orc_semg_filter, encode_orc_semg_gate,
+    encode_orc_sensor_config, encode_orc_settings,
 )
 from tiresias_workstation.application.orc_capture import OrcCapture
 from tiresias_workstation.domain.devices import BoardReset, DeviceTransport
-from tiresias_workstation.domain.orc import OrcDiag, OrcFeatures, OrcSensorConfig, OrcSettings
+from tiresias_workstation.domain.orc import OrcDiag, OrcFeatures, OrcSemgDkFilter, OrcSemgDkGate, OrcSensorConfig, OrcSettings
 
 _LOG = logging.getLogger(__name__)
 
@@ -50,6 +51,10 @@ class OrcStatus:
         uart: Whether the selected receiver is the Audio DK UART test mode (wire v6).
         sensor_config: DK-confirmed per-sensor configuration (UART only), or None.
         sensor_config_error: Why the sensor configuration is unavailable or was refused.
+        semg_filter: DK-confirmed sEMG filters (UART only), or None.
+        semg_filter_error: Why the DK filters are unavailable or were refused.
+        semg_gate: DK-confirmed sEMG RMS gate (UART only), or None.
+        semg_gate_error: Why the DK gate is unavailable or was refused.
     """
 
     address: str | None
@@ -66,6 +71,10 @@ class OrcStatus:
     uart: bool = False
     sensor_config: OrcSensorConfig | None = None
     sensor_config_error: str = ""
+    semg_filter: OrcSemgDkFilter | None = None
+    semg_filter_error: str = ""
+    semg_gate: OrcSemgDkGate | None = None
+    semg_gate_error: str = ""
 
 
 class OrcController(QObject):
@@ -130,6 +139,10 @@ class OrcController(QObject):
         self._settings_error = ""
         self._sensor_config: OrcSensorConfig | None = None
         self._sensor_config_error = ""
+        self._semg_filter: OrcSemgDkFilter | None = None
+        self._semg_filter_error = ""
+        self._semg_gate: OrcSemgDkGate | None = None
+        self._semg_gate_error = ""
         self._io_lock = asyncio.Lock()
         self._last_error = -100.0
         self._future: Future | None = None
@@ -147,7 +160,9 @@ class OrcController(QObject):
             return OrcStatus(self._address, self._connected, self._streaming, self._busy, self._operation, self._usb,
                              self._features, self._features_updated, self._features_error,
                              self._device_settings, self._settings_error, self._uart,
-                             self._sensor_config, self._sensor_config_error)
+                             self._sensor_config, self._sensor_config_error,
+                             self._semg_filter, self._semg_filter_error,
+                             self._semg_gate, self._semg_gate_error)
 
     def set_usb(self, enabled: bool) -> bool:
         """Choose USB Precision or direct BLE ECO only while disconnected/idle."""
@@ -193,6 +208,24 @@ class OrcController(QObject):
         """
         config.validate()
         return self._submit("apply_config", config)
+
+    def read_semg_filter(self) -> bool:
+        """Request the DK's sEMG filters (UART test mode)."""
+        return self._submit("read_filter")
+
+    def apply_semg_filter(self, config: OrcSemgDkFilter) -> bool:
+        """Apply the DK's sEMG filters, allowed while streaming, and require a matching readback."""
+        config.validate()
+        return self._submit("apply_filter", config)
+
+    def read_semg_gate(self) -> bool:
+        """Request the DK's sEMG RMS gate (UART test mode)."""
+        return self._submit("read_gate")
+
+    def apply_semg_gate(self, config: OrcSemgDkGate) -> bool:
+        """Apply the DK's sEMG gate, allowed while streaming, and require a matching readback."""
+        config.validate()
+        return self._submit("apply_gate", config)
 
     def scan(self) -> bool:
         """Request a user-initiated scan; return False while connected/busy."""
@@ -273,9 +306,11 @@ class OrcController(QObject):
             if operation in ("scan", "connect", "auto_connect_uart") and self._connected:
                 return False
             if operation in ("start", "stop", "disconnect", "apply_settings", "read_settings",
-                             "apply_config", "read_config") and not self._connected:
+                             "apply_config", "read_config", "apply_filter",
+                             "read_filter", "apply_gate", "read_gate") and not self._connected:
                 return False
-            if operation in ("apply_config", "read_config", "auto_connect_uart") and not self._uart:
+            if operation in ("apply_config", "read_config", "apply_filter", "read_filter",
+                             "apply_gate", "read_gate", "auto_connect_uart") and not self._uart:
                 return False
             if operation == "apply_settings" and (self._streaming or self._device_settings is None):
                 return False
@@ -382,12 +417,45 @@ class OrcController(QObject):
                     if actual != value:
                         raise ValueError("O DK não confirmou a configuração de sensores. Use Ler do DK.")
                 except Exception as error:
+                    # Reading back first: a successful read clears the error field.
+                    await self._load_sensor_config()
                     with self._lock:
                         self._sensor_config_error = str(error)
-                    await self._load_sensor_config()
                     raise
+                _LOG.info("DK confirmed sensor config: sEMG gain x%d, %d Hz, %d bit",
+                          actual.semg_gain, actual.semg_rate_hz, actual.semg_bits)
                 # The mic rate selects the filter chain: re-read the band/gate settings.
                 await self._load_settings()
+            elif operation == "read_filter":
+                await self._load_semg_filter()
+            elif operation == "apply_filter":
+                try:
+                    await self._transport.write_characteristic(
+                        ORC_SEMG_FILTER_KEY, encode_orc_semg_filter(value), response=True)
+                    actual = await self._load_semg_filter()
+                    if actual != value:
+                        raise ValueError("O DK não confirmou os filtros sEMG. Use Ler filtros do DK.")
+                except Exception as error:
+                    await self._load_semg_filter()
+                    with self._lock:
+                        self._semg_filter_error = str(error)
+                    raise
+                _LOG.info("DK confirmed sEMG filters: %s", actual)
+            elif operation == "read_gate":
+                await self._load_semg_gate()
+            elif operation == "apply_gate":
+                try:
+                    await self._transport.write_characteristic(
+                        ORC_SEMG_GATE_KEY, encode_orc_semg_gate(value), response=True)
+                    actual = await self._load_semg_gate()
+                    if actual != value:
+                        raise ValueError("O DK não confirmou o gate sEMG. Use Ler gate do DK.")
+                except Exception as error:
+                    await self._load_semg_gate()
+                    with self._lock:
+                        self._semg_gate_error = str(error)
+                    raise
+                _LOG.info("DK confirmed sEMG gate: %s", actual)
             elif operation == "save":
                 await asyncio.to_thread(self.capture.save_recording, Path(value))
                 if not self._closed:
@@ -450,6 +518,8 @@ class OrcController(QObject):
                 self._features_error = ""
             if self._uart:
                 await self._load_sensor_config()
+                await self._load_semg_filter()
+                await self._load_semg_gate()
             await self._load_settings()
             if epoch != self._epoch or not self._connected:
                 raise ConnectionError("ORC desconectou durante leitura da configuração.")
@@ -505,6 +575,42 @@ class OrcController(QObject):
                 self._sensor_config_error = ""
         return config
 
+    async def _load_semg_filter(self) -> OrcSemgDkFilter | None:
+        """Read the DK's sEMG filters; older firmware leaves the session usable."""
+        epoch = self._epoch
+        try:
+            data = await asyncio.wait_for(self._transport.read_characteristic(ORC_SEMG_FILTER_KEY), 10)
+            config = decode_orc_semg_filter(data)
+        except Exception as error:
+            with self._lock:
+                if epoch == self._epoch:
+                    self._semg_filter = None
+                    self._semg_filter_error = str(error)
+            return None
+        with self._lock:
+            if epoch == self._epoch:
+                self._semg_filter = config
+                self._semg_filter_error = ""
+        return config
+
+    async def _load_semg_gate(self) -> OrcSemgDkGate | None:
+        """Read the DK's sEMG gate; older firmware leaves the session usable."""
+        epoch = self._epoch
+        try:
+            data = await asyncio.wait_for(self._transport.read_characteristic(ORC_SEMG_GATE_KEY), 10)
+            config = decode_orc_semg_gate(data)
+        except Exception as error:
+            with self._lock:
+                if epoch == self._epoch:
+                    self._semg_gate = None
+                    self._semg_gate_error = str(error)
+            return None
+        with self._lock:
+            if epoch == self._epoch:
+                self._semg_gate = config
+                self._semg_gate_error = ""
+        return config
+
     async def _poll_features(self, epoch: int) -> None:
         """Read 8 bytes at 4 Hz while paused and 1 Hz while streaming.
 
@@ -558,6 +664,10 @@ class OrcController(QObject):
             self._settings_error = ""
             self._sensor_config = None
             self._sensor_config_error = ""
+            self._semg_filter = None
+            self._semg_filter_error = ""
+            self._semg_gate = None
+            self._semg_gate_error = ""
             self._features = None
             self._features_updated = 0.0
             self._features_error = ""

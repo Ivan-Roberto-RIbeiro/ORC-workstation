@@ -22,8 +22,11 @@ from tiresias_workstation.domain.orc import (
 )
 from tiresias_workstation.presentation.numeric_input import LenientDoubleSpinBox
 from tiresias_workstation.presentation.orc_audio import OrcAudio
+from tiresias_workstation.presentation.orc_semg_filter_panel import (
+    OrcSemgDkFilterPanel, OrcSemgDkGatePanel, OrcSemgFilterPanel,
+)
 from tiresias_workstation.presentation.orc_sensor_config_panel import OrcSensorConfigPanel
-from tiresias_workstation.presentation.orc_status_panel import OrcStatusPanel
+from tiresias_workstation.presentation.orc_status_panel import DEFAULT_SEMG_GAIN, OrcStatusPanel
 from tiresias_workstation.presentation.orc_waveform import OrcWaveform
 from tiresias_workstation.presentation.orc_webcam import OrcWebcamRecorder
 
@@ -286,6 +289,20 @@ class OrcScreen(QWidget):
         self.sensor_panel.read_requested.connect(self.controller.read_sensor_config)
         self.configuration_layout.addWidget(self.sensor_panel)
 
+        # Filters applied by the DK (sEMG subpage)
+        self.semg_dk_filter = OrcSemgDkFilterPanel()
+        self.semg_dk_filter.apply_requested.connect(self.controller.apply_semg_filter)
+        self.semg_dk_filter.read_requested.connect(self.controller.read_semg_filter)
+        self.configuration_layout.addWidget(self.semg_dk_filter)
+        self.semg_dk_gate = OrcSemgDkGatePanel()
+        self.semg_dk_gate.apply_requested.connect(self.controller.apply_semg_gate)
+        self.semg_dk_gate.read_requested.connect(self.controller.read_semg_gate)
+        self.configuration_layout.addWidget(self.semg_dk_gate)
+
+        # Display-only band-pass (sEMG subpage)
+        self.semg_filter = OrcSemgFilterPanel()
+        self.configuration_layout.addWidget(self.semg_filter)
+
         # Record & Live Listen section (Record subpage)
         self.record_section = QFrame()
         self.record_section.setObjectName("deviceCard")
@@ -462,25 +479,25 @@ class OrcScreen(QWidget):
 
         button_entries = (
             ("Botão 1 · VOL-\nSW1 (sw0) · P0.02",
-             "Diminui o ganho analógico PGA do microfone (CS47L63 IN2L) em −1 dB por toque (0 a 29 dB, debounce 40 ms)."),
+             "Diminui o ganho digital do microfone PDM em 1 dB por toque (−20 a +20 dB, debounce 40 ms)."),
             ("Botão 2 · VOL+\nSW2 (sw1) · P0.03",
-             "Aumenta o ganho analógico PGA do microfone (CS47L63 IN2L) em +1 dB por toque (0 a 29 dB, debounce 40 ms)."),
+             "Aumenta o ganho digital do microfone PDM em 1 dB por toque (−20 a +20 dB, debounce 40 ms)."),
             ("Botão 4 · Gate\nSW4 (sw3) · P0.06",
              "Com stream parado: mede o pico de silêncio por 500 ms e ativa o gate (padrão 85% do pico). Outro toque cancela ou desliga."),
             ("Botão 5 · Zero IMU\nSW5 (sw4) · P0.05",
              "Define a orientação 3D atual (Pitch / Roll / Yaw) como referência 0° da IMU (funciona parado ou durante o Play)."),
         )
         sensor_entries = (
-            ("sEMG · Fio L (+)\nA0 · P0.04 (AIN1)",
-             "Canal 0 do SAADC (12 bits). Limite elétrico: 0 a 1,8 V (VDD; máx. absoluto 2,1 V). Nunca ligar em P0.05/P0.06."),
-            ("sEMG · Fio R (−)\nA3 · P0.07 (AIN5)",
-             "Canal 1 do SAADC (12 bits, pwm0 desabilitado). O sinal transmitido é diferencial (L − R) × ganho."),
-            ("sEMG · Referência\nGND",
+            ("sEMG · Fio L (+)\nJ7 TIP · P14 pino 5",
+             "LINE IN esquerdo, IN2L do CS47L63 (acoplamento AC), PGA +25 dB: até cerca de ±40 mV por fio."),
+            ("sEMG · Fio R (−)\nJ7 RING · P14 pino 4",
+             "LINE IN direito, IN2R com o mesmo PGA. O sinal transmitido é (TIP − RING) × ganho digital."),
+            ("sEMG · Referência\nJ7 SLEEVE · P14 pino 6",
              "Terra comum da Audio DK para os eletrodos e o divisor/amplificador de instrumentação."),
             ("IMU · BMI270 (0x68)\nSDA P1.02 · SCL P1.03",
              "Barramento I2C1 (100 kHz, polling 50 Hz sem pino INT1). Alimentar VDD/VDDIO/CSB em 1,8 V e SDO em GND."),
-            ("Microfone · Áudio\nP14 LINE IN (TIP)",
-             "Microfone analógico AMM-3738-B-R na entrada IN2L do codec CS47L63 (I2S0) + SLEEVE em GND."),
+            ("Microfone PDM\nCLK P1.09 · DATA P1.01",
+             "P4 pinos 2 (CLK) e 3 (DATA). VDD em 1,8 V (P1 pino 1), L/R e GND em GND. Não usar o P15: ele divide o IN2 com o LINE IN."),
             ("UART Teste (VCOM0)\nTX P1.05 · RX P1.04",
              "UART0 interna (115200 baud) ligada ao USB J-Link de debug da placa (sem fios externos)."),
         )
@@ -552,6 +569,9 @@ class OrcScreen(QWidget):
             self.hardware_dictionary_section.setVisible(all_cfg or page == "status")
             self.mic_filter_section.setVisible(all_cfg or page == "mic")
             self.record_section.setVisible(all_cfg or page == "record")
+            self.semg_filter.setVisible(all_cfg or page == "semg")
+            self.semg_dk_filter.setVisible(all_cfg or page == "semg")
+            self.semg_dk_gate.setVisible(all_cfg or page == "semg")
             if page in ("imu", "semg", "mic"):
                 self.sensor_panel.set_focus_sensor(page)
             elif all_cfg:
@@ -987,13 +1007,18 @@ class OrcScreen(QWidget):
         self.config_status_panel.setVisible(state.uart or self._current_page == "status")
         diag, updated, diag_error = self.controller.diag() if state.uart else (None, 0.0, "")
         age = time.monotonic() - updated if diag else 0.0
+        gain = state.sensor_config.semg_gain if state.sensor_config else DEFAULT_SEMG_GAIN
         if state.uart:
-            self.status_panel.show_diag(diag, age, state.connected, diag_error)
+            self.status_panel.show_diag(diag, age, state.connected, diag_error, gain)
         if state.uart or self._current_page == "status":
-            self.config_status_panel.show_diag(diag, age, state.connected and state.uart, diag_error)
+            self.config_status_panel.show_diag(diag, age, state.connected and state.uart, diag_error, gain)
         self.sensor_panel.set_state(uart=state.uart, connected=state.connected, streaming=state.streaming,
                                     busy=state.busy, confirmed=state.sensor_config,
                                     error=state.sensor_config_error, operation=state.operation)
+        self.semg_dk_filter.set_state(uart=state.uart, connected=state.connected, busy=state.busy,
+                                      confirmed=state.semg_filter, error=state.semg_filter_error)
+        self.semg_dk_gate.set_state(uart=state.uart, connected=state.connected, busy=state.busy,
+                                    confirmed=state.semg_gate, error=state.semg_gate_error)
         if self._current_page in ("status", "record"):
             self.sensor_panel.hide()
         packet = snapshot.packet
@@ -1045,6 +1070,7 @@ class OrcScreen(QWidget):
         if state.busy:
             action = {"read_settings": "lendo configuração", "apply_settings": "aplicando configuração",
                       "read_config": "lendo sensores", "apply_config": "aplicando sensores",
+                      "read_filter": "lendo filtros sEMG", "apply_filter": "aplicando filtros sEMG",
                       "reset": "reiniciando o DK"}.get(
                           state.operation, state.operation)
             connection = f"ORC: {action}…"
@@ -1107,9 +1133,13 @@ class OrcScreen(QWidget):
             self.plots[0].set_samples(snapshot.mic, available=bool(snapshot.mic))
             for ch in range(2):
                 self.plots[ch+1].rate = emg_rate
-                self.plots[ch+1].title = (f"sEMG 1 (L - R) · PCM{bits}" if ch == 0 else f"sEMG {ch+1} · PCM{bits}") + (suffix if emg else "")
+                # The hidden second channel is not worth filtering at every refresh.
+                values, band_text = (self.semg_filter.process(snapshot.semg[ch], emg_rate)
+                                     if not self.plots[ch+1].isHidden() else (snapshot.semg[ch], ""))
+                name = f"sEMG 1 (L - R) · PCM{bits}" if ch == 0 else f"sEMG {ch+1} · PCM{bits}"
+                self.plots[ch+1].title = name + band_text + (suffix if emg else "")
                 self.plots[ch+1].amplitude = self.emg_scale.value()
-                self.plots[ch+1].set_samples(snapshot.semg[ch], available=emg)
+                self.plots[ch+1].set_samples(values, available=emg)
             self.imu_plot.rate = 1000 // packet.block_ms if packet else (100 if precision else 50)
             self.imu_plot.seconds = self.time_scale.value()
             self.imu_plot.title = "BMI270 · Pitch / Roll / Yaw (°)" + ("" if imu_live else " · Last received")

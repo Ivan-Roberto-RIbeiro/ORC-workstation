@@ -25,8 +25,8 @@ from PySide6.QtCore import QThread, Qt
 from PySide6.QtSerialPort import QSerialPortInfo
 
 from tiresias_workstation.adapters.orc_protocol import (
-    ORC_CONFIG_KEY, ORC_CONTROL_UUID, ORC_DIAG_KEY, ORC_FEATURES_UUID, ORC_SETTINGS_UUID, ORC_TELEMETRY_UUID,
-    decode_orc_diag,
+    ORC_CONFIG_KEY, ORC_CONTROL_UUID, ORC_DIAG_KEY, ORC_FEATURES_UUID, ORC_SEMG_FILTER_KEY, ORC_SEMG_GATE_KEY, ORC_SETTINGS_UUID,
+    ORC_TELEMETRY_UUID, decode_orc_diag,
 )
 from tiresias_workstation.adapters.orc_usb import _RETIRING, FrameDecoder, _SerialWorker, encode_frame
 from tiresias_workstation.domain.devices import DiscoveredDevice
@@ -51,6 +51,10 @@ CMD_DIAG_READ = 0x09
 CMD_PING = 0x0A
 CMD_CONFIG_READ = 0x0B
 CMD_CONFIG_WRITE = 0x0C
+CMD_SEMG_FILTER_READ = 0x0D
+CMD_SEMG_FILTER_WRITE = 0x0E
+CMD_SEMG_GATE_READ = 0x0F
+CMD_SEMG_GATE_WRITE = 0x10
 EVT_TELEMETRY = 0x90
 EVT_DIAG = 0x92
 # Firmware watchdog stops the stream after 3 s without host frames.
@@ -94,8 +98,10 @@ class OrcUartTransport:
     """Implement the ORC transport contract over the Audio DK test-mode UART.
 
     Attributes:
-        last_diag: Latest raw DIAG payload (72 bytes), empty until received.
+        last_diag: Latest raw DIAG payload (72 bytes v1, 96 bytes v2), empty until received.
         missed_responses: Requests whose answer was lost while the link stayed up.
+        tx_bytes: Bytes of request frames handed to the serial worker since connect,
+            compared with the DK's DIAG v2 ``rx_bytes`` to locate host -> DK losses.
     """
 
     def __init__(self) -> None:
@@ -117,6 +123,7 @@ class OrcUartTransport:
         self._address = ""
         self._last_frame = 0.0
         self.missed_responses = 0
+        self.tx_bytes = 0
         self.last_diag = b""
         self._rx_lock = Lock()
         self._rx_traffic: deque[tuple[float, int]] = deque(maxlen=4096)
@@ -174,6 +181,7 @@ class OrcUartTransport:
         self._closing = False
         self.last_diag = b""
         self.missed_responses = 0
+        self.tx_bytes = 0
         self._frames_ok = 0
         self._stats_logged = None
         self._last_frame = time.monotonic()
@@ -279,10 +287,12 @@ class OrcUartTransport:
                 # Counted as Invalid by the capture, like the USB gateway path.
                 self._callback(b"")
             for kind, request, payload in frames:
-                if kind == EVT_TELEMETRY:
+                # Events carry request 0. The kind alone is ambiguous: the response to
+                # SEMG_GATE_WRITE (0x10 | 0x80) equals EVT_TELEMETRY.
+                if kind == EVT_TELEMETRY and request == 0:
                     if self._callback is not None and self._ready:
                         self._callback(payload)
-                elif kind == EVT_DIAG:
+                elif kind == EVT_DIAG and request == 0:
                     self.last_diag = payload
                     if self._diag_callback is not None and self._ready:
                         self._diag_callback(payload)
@@ -336,7 +346,9 @@ class OrcUartTransport:
         request = self._sequence
         future = self._loop.create_future()
         self._pending[request] = (kind | 0x80, future)
-        self._worker.command.emit({"action": "write", "data": encode_frame(kind, request, payload, MAGIC)})
+        frame = encode_frame(kind, request, payload, MAGIC)
+        self.tx_bytes += len(frame)
+        self._worker.command.emit({"action": "write", "data": frame})
         try:
             return await asyncio.wait_for(future, timeout)
         except TimeoutError as error:
@@ -359,6 +371,16 @@ class OrcUartTransport:
             if len(value) != 16:
                 raise ValueError("Configuração de sensores exige 16 bytes.")
             await self._exchange(CMD_CONFIG_WRITE, value, timeout=5)
+            return
+        if characteristic_uuid == ORC_SEMG_FILTER_KEY:
+            if len(value) != 6:
+                raise ValueError("Filtro sEMG exige 6 bytes.")
+            await self._exchange(CMD_SEMG_FILTER_WRITE, value, timeout=5)
+            return
+        if characteristic_uuid == ORC_SEMG_GATE_KEY:
+            if len(value) != 4:
+                raise ValueError("Gate sEMG exige 4 bytes.")
+            await self._exchange(CMD_SEMG_GATE_WRITE, value, timeout=5)
             return
         if characteristic_uuid != ORC_CONTROL_UUID or not (
                 value in (b"\x01", b"\x02") or len(value) == 2 and value[0] == 3):
@@ -406,13 +428,23 @@ class OrcUartTransport:
     def link_stats_line(self) -> str:
         """Describe link quality from both ends for the diagnostics log.
 
+        The PC's ``pc_tx_bytes`` (since connect) and the DK's ``dk_rx_bytes`` (since
+        reset) have different origins, so compare how much each grows between two
+        lines: if the DK receives fewer bytes than the PC wrote and ``dk_rx_overrun``
+        stays still, the bytes were lost before the nRF (J-Link interface MCU or USB);
+        a growing ``dk_rx_overrun`` means the DK's RX interrupt ran too late.
+
         Returns:
             PC-side counters (valid and corrupt frames, unanswered requests, receive
-            rate in bytes per second) and, when a DIAG was received, the DK's own
-            counters (frames sent and dropped, host frames received and rejected).
+            rate in bytes per second, request bytes written) and, when a DIAG was
+            received, the DK's own counters (frames sent and dropped, host frames
+            received and rejected, plus the v2 split of the rejections) and the
+            state of its sEMG capture in the latest DIAG window: wire ranges are
+            raw SAADC codes (0..4095), the L - R peak is PCM16 after the gain.
         """
         line = (f"UART link {self._address}: frames_ok={self._frames_ok} corrupt={self._decoder.corrupt} "
-                f"responses_missed={self.missed_responses} rx={self.link_rx_bytes_per_s():.0f} B/s")
+                f"responses_missed={self.missed_responses} rx={self.link_rx_bytes_per_s():.0f} B/s "
+                f"pc_tx_bytes={self.tx_bytes}")
         if self.last_diag:
             try:
                 diag = decode_orc_diag(self.last_diag)
@@ -420,6 +452,16 @@ class OrcUartTransport:
                 return f"{line} | DIAG unreadable: {error}"
             line += (f" | dk_tx_frames={diag.tx_frames} dk_tx_dropped={diag.tx_dropped} "
                      f"dk_rx_frames={diag.rx_frames} dk_rx_errors={diag.rx_errors}")
+            if diag.rx_bytes is not None:
+                line += (f" dk_rx_bytes={diag.rx_bytes} dk_rx_overrun={diag.rx_overrun} "
+                         f"dk_rx_line={diag.rx_line_other} dk_rx_crc={diag.rx_crc_errors} "
+                         f"dk_rx_format={diag.rx_format_errors} dk_rx_ring={diag.rx_ring_overflow}")
+            line += (f" | dk_streaming={diag.streaming:d} semg_ready={diag.semg_ready:d} "
+                     f"semg_running={diag.semg_running:d} semg_samples={diag.semg_samples} "
+                     f"semg_adc_errors={diag.semg_adc_errors} semg_drops={diag.semg_drops} "
+                     f"semg_wire_l={diag.wire_min[0]}..{diag.wire_max[0]} "
+                     f"semg_wire_r={diag.wire_min[1]}..{diag.wire_max[1]} "
+                     f"semg_diff_peak={diag.diff_peak} semg_diff_saturated={diag.diff_saturated}")
         return line
 
     def _maybe_log_stats(self, now: float) -> None:
@@ -436,7 +478,9 @@ class OrcUartTransport:
         """Read control, button state, settings or the latest DIAG through the DK."""
         command = {ORC_CONTROL_UUID: CMD_CONTROL_READ, ORC_FEATURES_UUID: CMD_FEATURES_READ,
                    ORC_SETTINGS_UUID: CMD_SETTINGS_READ, ORC_DIAG_KEY: CMD_DIAG_READ,
-                   ORC_CONFIG_KEY: CMD_CONFIG_READ}.get(characteristic_uuid)
+                   ORC_CONFIG_KEY: CMD_CONFIG_READ,
+                   ORC_SEMG_FILTER_KEY: CMD_SEMG_FILTER_READ,
+                   ORC_SEMG_GATE_KEY: CMD_SEMG_GATE_READ}.get(characteristic_uuid)
         if command is None:
             raise ValueError("Leitura UART não suportada.")
         return await self._exchange(command)

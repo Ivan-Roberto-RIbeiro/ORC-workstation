@@ -1,7 +1,7 @@
 """Edit the per-sensor configuration of the ORC UART test mode (one area per sensor).
 
-Microphone (CS47L63 PGA + digital IN2L_VOL, rate, bits), sEMG (digital L - R gain,
-SAADC rate, bits) and IMU (BMI270 polling rate and full-scale ranges). Drafts are
+Microphone (PDM digital gain, rate, bits), sEMG (LINE IN analog PGA, digital L - R
+gain, rate, bits) and IMU (BMI270 polling rate and full-scale ranges). Drafts are
 kept apart from the DK-confirmed values, like the filter/gate settings. Gains may
 be applied while streaming; rates, bit widths and IMU ranges need the stream
 stopped. A new DK confirmation (Apply/Read) replaces the drafts. A live estimate
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from tiresias_workstation.domain.orc import (
     ACCEL_RANGES_G, GYRO_RANGES_DPS, IMU_RATES_HZ, MIC_RATES_HZ, UART_BAUD, OrcSensorConfig,
+    line_full_scale_mv,
 )
 
 OK, WARN, ERROR = "#16834a", "#9c6900", "#bd3030"
@@ -60,23 +61,22 @@ class OrcSensorConfigPanel(QWidget):
         boxes.setSpacing(10)
         layout.addLayout(boxes)
 
-        self.mic_group = mic = QGroupBox("Microfone · CS47L63 IN2L")
+        self.mic_group = mic = QGroupBox("Microfone · PDM externo (P1.09/P1.01)")
         form = QFormLayout(mic)
         self.mic_rate = self._combo(MIC_RATES_HZ, "{} Hz", "Taxa de amostragem do microfone")
         self.mic_bits = self._spin(8, 16, " bits", "Bits por amostra do microfone")
-        self.mic_pga = self._spin(0, 29, " dB", "Ganho analógico PGA do microfone")
-        self.mic_digital = self._spin(-20, 31, " dB", "Ganho digital IN2L_VOL do microfone")
+        self.mic_digital = self._spin(-20, 20, " dB", "Ganho digital do microfone PDM")
         form.addRow("Amostragem", self.mic_rate)
         form.addRow("Bit length", self.mic_bits)
-        form.addRow("Ganho PGA (analógico)", self.mic_pga)
         form.addRow("Ganho digital", self.mic_digital)
         mic_note = QLabel("2000 Hz: FIR ECO (100–940 Hz). 4000 Hz: cadeia Precision (até 1500 Hz). "
-                          "VOL+/VOL− no DK também mudam o PGA.")
+                          "VOL+/VOL− no DK também mudam este ganho."
+                          " O microfone PDM não tem ganho analógico.")
         mic_note.setWordWrap(True)
         form.addRow(mic_note)
         boxes.addWidget(mic, 1)
 
-        self.semg_group = semg = QGroupBox("sEMG · canal 1 (L − R)")
+        self.semg_group = semg = QGroupBox("sEMG · LINE IN (TIP − RING)")
         form = QFormLayout(semg)
         self.semg_rate = self._spin(250, 2500, " Hz", "Taxa de amostragem do sEMG por canal")
         self.semg_rate.setSingleStep(50)
@@ -85,9 +85,13 @@ class OrcSensorConfigPanel(QWidget):
         self.semg_gain_db = QLabel()
         form.addRow("Amostragem", self.semg_rate)
         form.addRow("Bit length", self.semg_bits)
+        self.line_pga = self._spin(0, 29, " dB", "Ganho analógico PGA do LINE IN (sEMG)")
+        form.addRow("Ganho PGA (analógico)", self.line_pga)
         form.addRow("Ganho digital", self.semg_gain)
         form.addRow("", self.semg_gain_db)
-        semg_note = QLabel("SAADC 12 bits, ADC_GAIN_1_6 fixo (0–3,6 V; entrada máx. 1,8 V). "
+        self.line_limit = QLabel()
+        form.addRow("Limite por fio", self.line_limit)
+        semg_note = QLabel("Jack J7: TIP e RING com o mesmo ganho, subtraídos no DK depois da conversão. "
                            "Taxa em passos de 50 Hz.")
         semg_note.setWordWrap(True)
         form.addRow(semg_note)
@@ -125,7 +129,7 @@ class OrcSensorConfigPanel(QWidget):
 
         self._structural = (self.mic_rate, self.mic_bits, self.semg_rate, self.semg_bits,
                             self.imu_rate, self.accel_range, self.gyro_range)
-        self._gains = (self.mic_pga, self.mic_digital, self.semg_gain)
+        self._gains = (self.line_pga, self.mic_digital, self.semg_gain)
         for widget in (*self._structural, *self._gains):
             signal = widget.currentIndexChanged if isinstance(widget, QComboBox) else widget.valueChanged
             signal.connect(self._update_budget)
@@ -148,8 +152,8 @@ class OrcSensorConfigPanel(QWidget):
         self.imu_group.setVisible(sensor in (None, "imu"))
         titles = {
             None: "Sensores · configuração no DK (modo teste UART)",
-            "mic": "Microfone · ganho PGA/digital, amostragem e resolução no DK",
-            "semg": "sEMG · amostragem, bit length e ganho diferencial (L − R) no DK",
+            "mic": "Microfone PDM · ganho digital, amostragem e resolução no DK",
+            "semg": "sEMG no LINE IN · amostragem, bit length e ganhos analógico e digital no DK",
             "imu": "IMU · BMI270 amostragem e faixas de acelerômetro/giroscópio no DK",
         }
         self.heading.setText(titles[sensor])
@@ -182,7 +186,7 @@ class OrcSensorConfigPanel(QWidget):
         """Show a configuration in all widgets (used for DK confirmations)."""
         self.mic_rate.setCurrentIndex(self.mic_rate.findData(config.mic_rate_hz))
         self.mic_bits.setValue(config.mic_bits)
-        self.mic_pga.setValue(config.mic_pga_db)
+        self.line_pga.setValue(config.line_pga_db)
         self.mic_digital.setValue(config.mic_digital_db)
         self.semg_rate.setValue(config.semg_rate_hz)
         self.semg_bits.setValue(config.semg_bits)
@@ -196,7 +200,7 @@ class OrcSensorConfigPanel(QWidget):
     def draft(self) -> OrcSensorConfig:
         """Return the configuration currently shown in the widgets (not validated)."""
         rate = self.semg_rate.value()
-        return OrcSensorConfig(self.mic_rate.currentData(), self.mic_bits.value(), self.mic_pga.value(),
+        return OrcSensorConfig(self.mic_rate.currentData(), self.mic_bits.value(), self.line_pga.value(),
                                self.mic_digital.value(), rate - rate % 50, self.semg_bits.value(),
                                self.semg_gain.value(), self.imu_rate.currentData(),
                                self.accel_range.currentData(), self.gyro_range.currentData())
@@ -208,7 +212,7 @@ class OrcSensorConfigPanel(QWidget):
         self._sync_visibility()
         self._streaming = streaming
         if confirmed is not None and confirmed != self._confirmed:
-            # The DK changed (Apply/Read, or VOL+/VOL- on the PGA): show what it confirmed.
+            # The DK changed (Apply/Read, or VOL+/VOL- on the microphone): show what it confirmed.
             self.load(confirmed)
         elif confirmed is None:
             self._confirmed = None
@@ -230,6 +234,8 @@ class OrcSensorConfigPanel(QWidget):
         else:
             text = ("Confirmado no DK · " + self._describe(confirmed)
                     + (" · Durante o stream só os ganhos podem mudar." if streaming else ""))
+            if self.draft() != confirmed:
+                text += " · Alterações não aplicadas: clique em Aplicar sensores no DK."
             if error:
                 text += " · Último erro: " + error
         self.status_label.setText(text)
@@ -237,15 +243,16 @@ class OrcSensorConfigPanel(QWidget):
     @staticmethod
     def _describe(config: OrcSensorConfig) -> str:
         """Summarize a configuration in one line."""
-        return (f"Mic {config.mic_rate_hz} Hz/{config.mic_bits} bit, PGA {config.mic_pga_db} dB, "
-                f"digital {config.mic_digital_db:+d} dB · sEMG {config.semg_rate_hz} Hz/{config.semg_bits} bit "
-                f"×{config.semg_gain} · IMU {config.imu_rate_hz} Hz ±{config.accel_range_g} g "
+        return (f"Mic {config.mic_rate_hz} Hz/{config.mic_bits} bit, "
+                f"digital {config.mic_digital_db:+d} dB · sEMG {config.semg_rate_hz} Hz/{config.semg_bits} bit, "
+                f"PGA {config.line_pga_db} dB ×{config.semg_gain} · IMU {config.imu_rate_hz} Hz ±{config.accel_range_g} g "
                 f"±{config.gyro_range_dps} °/s")
 
     def _update_budget(self, *_args) -> None:
         """Show the estimated link load (before LZ4) for the edited configuration."""
         config = self.draft()
         self.semg_gain_db.setText(f"= {20 * math.log10(config.semg_gain):+.1f} dB")
+        self.line_limit.setText(f"±{line_full_scale_mv(config.line_pga_db):.1f} mV")
         load = config.link_load()
         kbit = config.link_bytes_per_s() * 8 / 1000
         color = OK if load <= WARN_LOAD else WARN if load <= 1.0 else ERROR

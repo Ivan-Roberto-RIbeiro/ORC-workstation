@@ -70,7 +70,8 @@ prazo; a interface só mostra START aceito depois do retorno ATT do transmissor.
 Filas de recepção são limitadas. Corrupção CRC incrementa Invalid durante
 streaming; Lost é calculado pela sequência ORC, incluindo descartes do gateway.
 
-Microfone, dois canais sEMG (`P0.04`/`AIN1`/`A0` e `P0.07`/`AIN5`/`A3`, SAADC 12 bits com
+Desde 2026-12-03 o modo teste UART lê o sEMG no LINE IN e um microfone PDM em P1.09/P1.01. No arranjo
+anterior (BLE e opção em `n`): microfone, dois canais sEMG (`P0.04`/`AIN0`/`A0` e `P0.07`/`AIN3`/`A3`, SAADC 12 bits com
 `ADC_GAIN_1_6` = escala interna `0–3,6 V` e limite elétrico nos pinos da Audio DK `VDD = 1,8 V` de `0..2,1 V`, `CONFIG_ORC_SEMG_SIMULATION=n` por padrão) e BMI270 são reais;
 a simulação de sEMG só entra se reabilitada explicitamente no firmware do Audio DK. Pitch, roll e yaw são graus inteiros com sinal obtidos por fusão
 Mahony de 6 eixos no firmware (pitch/roll estabilizados pela gravidade; yaw
@@ -252,9 +253,12 @@ Pelo USB, atualize também `C:/Orc-gateway` (HELLO v2, comando 06). Gateway v1
 continua recebendo sinais, mas não fornece o estado dos botões.
 
 Os GPIOs do Audio DK são B4=P0.06 (`sw3`) e B5=P0.05 (`sw4`), com debounce de
-40 ms e um evento por pressão. Os dois canais sEMG físicos usam **P0.04 (`AIN1`/`A0`)**
-e **P0.07 (`AIN5`/`A3`)**, preservando B4 e B5 livres de conflito; não conecte
+40 ms e um evento por pressão. Os dois canais sEMG físicos usam **P0.04 (`AIN0`/`A0`)**
+e **P0.07 (`AIN3`/`A3`)**, preservando B4 e B5 livres de conflito; não conecte
 entradas analógicas em P0.05 ou P0.06 enquanto os botões estiverem ativos.
+P0.04 também é o Botão 3 da Audio DK (`sw2`, não usado pelo firmware): não o
+pressione com o sEMG ligado, pois ele aterra o fio L. Firmware gravado antes da
+correção de 02/12/2026 amostra P0.05 e P0.26 em vez desses pinos.
 
 
 ### Rejeição de 60/120/180 Hz e limiar 85% — 20/10/2026
@@ -311,14 +315,13 @@ gravado na Audio DK. O link usa o **USB de debug (J-Link)** da DK: escolha a
 | Linha | Fonte | Verde | Amarelo | Vermelho |
 |---|---|---|---|---|
 | Link UART | contadores TX/RX do DK | DIAG < 1 s | erros/descartes novos | DIAG > 1 s |
-| Microfone (CS47L63 IN2L, P14 TIP) | pico/RMS PCM16 antes do gate, PGA, gate | sinal | silêncio, clipping, falhas | codec/I2S sem blocos |
+| Microfone (PDM em P1.09/P1.01) | pico/RMS PCM16 antes do gate, gate | sinal | silêncio, clipping, falhas | sem blocos PDM |
 | IMU (BMI270 0x68) | flags, contadores e ângulos | 50 Hz válido | leituras inválidas | ausente/sem leitura |
-| sEMG fio L (A0/P0.04) e fio R (A3/P0.07) | códigos SAADC atual/mín/máx → V = código×3,6/4096 | variação presente | ≈ 0 V, sem variação, ≥ 1,7 V | ≥ 1,8 V (VDD), falha do SAADC |
-| sEMG canal 1 (L−R)×100 | pico e saturações PCM16 | sinal | saturação (\|L−R\| > ~18 mV), diferença nula | — |
+| sEMG LINE IN (TIP − RING) | pico e saturações PCM16, PGA | sinal | saturação da diferença ou de um fio, diferença nula | sem amostras |
 | sEMG canal 2 | — | — | — | cinza: desativado (1 canal) |
 
-O SAADC só amostra durante o stream, então os fios L/R ficam cinza ("Parado")
-antes do Play.
+O sEMG só é enviado durante o stream e fica cinza ("Parado") antes do Play. Desde
+2026-12-03 não há linhas por fio.
 
 **Exibição (01/12/2026)** — objetivo: ganhar espaço vertical e facilitar a
 leitura. Vale para as duas instâncias do painel (Gráficos e CONFIG → Status):
@@ -342,8 +345,8 @@ testado com o DK físico.
 
 | Sensor | Ganho | Amostragem | Bit length |
 |---|---|---|---|
-| Microfone (CS47L63 IN2L) | PGA analógico 0–29 dB e digital IN2L_VOL −20…+31 dB | 2000 Hz (FIR ECO) ou 4000 Hz (cadeia Precision) | 8–16 |
-| sEMG canal 1 (L − R) | digital ×1…×1000 (mostra dB; padrão ×100 = +40 dB) | 250–2500 Hz, passos de 50 Hz | 8–16 |
+| Microfone PDM (P1.09/P1.01, desde 2026-12-03) | digital −20…+20 dB | 2000 Hz (FIR ECO) ou 4000 Hz (cadeia Precision) | 8–16 |
+| sEMG LINE IN (TIP − RING) | PGA analógico 0–29 dB (padrão +25) e digital ×1…×1000 (padrão ×1) | 250–2500 Hz, passos de 50 Hz | 8–16 |
 | IMU BMI270 | faixas ±2/4/8/16 g e ±125…2000 °/s | 25/50/100 Hz | 16 (fixo no sensor) |
 
 - **Aplicar sensores no DK** envia CONFIG (16 B) e exige que a leitura de volta
@@ -400,6 +403,27 @@ No modo UART, o log também recebe a cada 10 s uma linha `UART link` com a
 qualidade do link: quadros válidos e corrompidos e respostas perdidas do lado do
 PC, e quadros enviados e descartados e erros de recepção do lado do DK (vindos do
 DIAG).
+
+**DIAG v2 (01/12/2026).** O firmware de teste atual envia DIAG v2 (96 bytes): os
+72 bytes do v1 sem mudança e mais seis contadores `u32` do sentido PC → DK,
+acumulados desde o reset. A workstation aceita v1 e v2. Com v2, a linha `UART link`
+ganha estes campos:
+
+| Campo | Significado |
+|---|---|
+| `pc_tx_bytes` | bytes de pedidos que o PC escreveu desde a conexão |
+| `dk_rx_bytes` | bytes que a UARTE do DK recebeu desde o reset |
+| `dk_rx_overrun` | overrun da UARTE: o DK rearmou o DMA de 1 byte tarde demais (perda **no DK**) |
+| `dk_rx_line` | erro de framing, paridade ou break na linha RX do DK |
+| `dk_rx_crc` | quadros do host recusados pelo CRC32 |
+| `dk_rx_format` | quadros com comprimento impossível ou lixo que encheu o buffer do parser |
+| `dk_rx_ring` | anel RX de 512 B do DK cheio |
+
+Como ler: compare quanto cada contador cresce entre duas linhas. Se `dk_rx_bytes`
+cresce menos que `pc_tx_bytes` e `dk_rx_overrun` não muda, os bytes se perderam
+antes do nRF (MCU de interface J-Link ou USB). Se `dk_rx_overrun` cresce, a ISR de
+RX do DK atrasou (por exemplo, pela ISR do I2S de mesma prioridade). `dk_rx_errors`
+continua sendo o total.
 
 **START com resposta perdida (01/12/2026).** Um byte descartado na VCOM pode
 perder a resposta ao START depois que o DK já começou a transmitir. Antes, a
@@ -477,3 +501,139 @@ precisa estar no `PATH`.
 **Pendências:** investigar as 15 falhas de teste acima; sincronização com `C:\tiresias-workstation-main` **não feita** (ver abaixo).
 
 **Impacto entre projetos:** `C:\tiresias-workstation-main` diverge de `C:\ORC-workstation` em 17 arquivos de `src/` (inclui `main_window.py`, que aqui é o shell dedicado ao ORC, e `prescription_screen.py`, que só existe lá), além de `AGENTS.md` e `docs/orc.md`, e ainda tem `resumo_agente.md`. Copiar tudo removeria funções do outro projeto; a sincronização fica registrada como pendente até o escopo ser definido.
+
+## Filtros sEMG no DK (SEMG_FILTER, 2026-12-02)
+
+| Comando | Código | Payload |
+|---|---|---|
+| `SEMG_FILTER_READ` | `0x0D` | resposta de 6 bytes |
+| `SEMG_FILTER_WRITE` | `0x0E` | 6 bytes, resposta com os valores confirmados; permitido com stream ativo |
+
+Payload v1 (little-endian): `version=1`, `flags` (bit0 passa-banda, bit1 notches da rede),
+`low_hz` u16, `high_hz` u16, com `1 <= low < high <= 1249`. Padrão no boot: os dois
+filtros ligados, 20-450 Hz; o valor não persiste ao resetar. Passa-banda = passa-alta
+e passa-baixa Butterworth de 4ª ordem; notches IIR em 60 Hz e harmônicos até 540 Hz, cada um com 6 Hz a −3 dB (desde 2026-12-03; antes só 60 Hz). Corte em 0,49 da taxa ou acima
+é omitido. Os filtros atuam em (L - R) antes do ganho e alteram o sinal transmitido.
+Firmware anterior responde `-ENOTSUP`. `HELLO` continua na versão 2 e `CONFIG` v1 não mudou.
+
+Na workstation: Configuração → sEMG → **filtros no DK** → **Aplicar filtros no DK**.
+O painel mostra o que o DK confirmou e avisa quando há alterações não aplicadas (o
+painel de sensores faz o mesmo com o ganho). Os filtros do gráfico, abaixo, continuam
+independentes: com os do DK ligados, deixe os do gráfico desligados para não filtrar
+duas vezes. O painel de status usa o ganho confirmado nos avisos de L - R.
+
+## Notch de 60 Hz no Dashboard
+
+Dashboard → Revisar → **Notch 60 Hz** filtra só o traçado do sEMG: passa-alta de
+20 Hz e notches de 2 Hz de largura em 60 Hz e em cada harmônico abaixo da metade da
+taxa do sEMG, em fase zero (transitório de décimos de segundo nas pontas). Cartões,
+tabela de eventos, ML e exportação usam o sinal gravado. Trechos saturados perderam
+o sEMG na captura; o filtro não os reconstrói.
+
+## Filtro passa-banda do sEMG (gráfico)
+
+Em **CONFIG · sEMG**, "Ativar filtro" aplica um Butterworth passa-banda causal
+(protótipo de ordem 4, `scipy.signal.sosfilt`) à janela do gráfico sEMG. Padrão:
+desligado, 20 a 450 Hz. Faixas dos campos: inferior 1–1200 Hz, superior
+2–1249 Hz; o superior efetivo fica abaixo de metade da taxa (a 500 Hz, 249 Hz).
+Banda impossível mostra o sinal bruto com aviso no título. Lacunas (NaN)
+continuam vazias. A gravação `.mat` e o Dashboard usam o sinal bruto; os ajustes
+não são salvos entre execuções. O filtro não desfaz saturação no DK.
+
+Na primeira ativação o SciPy é carregado em segundo plano (cerca de 3 s) e o
+título mostra `carregando o filtro (mostrando bruto)`. A banda padrão de 20–450 Hz
+remove deslocamento e deriva, mas **não remove a rede de 60 Hz nem harmônicos**:
+se o sinal for dominado por eles, o gráfico quase não muda.
+
+O mesmo painel tem a opção **Notch 60 Hz**, independente do passa-banda: IIR de
+2ª ordem, Q = 30 (largura de 2 Hz a −3 dB), só no gráfico. Não remove harmônicos
+(120, 180 Hz) nem recupera amostras saturadas. Cada trecho contínuo é preparado com
+seus primeiros 0,1 s repetidos por 1 s, para o gráfico não oscilar na borda esquerda.
+
+## sEMG saturando (modo teste UART)
+
+Desde 2026-12-03 o sEMG vem do LINE IN: com PGA de +25 dB, cada fio satura em ±39,8 mV. O PGA e o
+ganho digital (1× no boot) estão em Configuração → sEMG. O texto abaixo é do SAADC (histórico).
+
+O firmware mede A0 − A3 em modo diferencial (±150 mV na entrada) e multiplica pelo ganho
+digital, 32× (+30 dB) por padrão desde 02/12 (antes 63×). A escala é de 16 × ganho em PCM16
+(1 × ganho em PCM12) por 0,88 mV; com 32×, cerca de 56 mV filtrados já saturam. O ganho é ajustável em
+Configuração → sEMG com o stream parado. O filtro do gráfico não recupera amostras
+saturadas no DK.
+
+O `orc_diag.log` registra a faixa bruta de cada fio (`semg_wire_l`, `semg_wire_r`,
+códigos 0..4095, última janela DIAG), `semg_diff_peak` e `semg_diff_saturated`. Fio
+encostado em 0 ou 4095 indica problema na entrada analógica (polarização, eletrodo
+solto), que o ganho não resolve. Desde 02/12 o DK não lê os fios em separado: `0..0` nos
+dois, com amostras, significa "não medido".
+
+## sEMG sem amostras com stream ativo (modo teste UART)
+
+A cada 10 s o `orc_diag.log` registra `dk_streaming`, `semg_ready`,
+`semg_running`, `semg_samples`, `semg_adc_errors` e `semg_drops` da última DIAG.
+Com `semg_running=1` e `semg_samples=0`, o firmware de teste escreve no RTT, no
+máximo a cada 5 s, `sEMG sem amostras com timer armado: alarmes=… leituras=…
+concluidas=…`: alarmes parados indicam o TIMER0; `leituras` maior que
+`concluidas` e parado indica uma conversão que não retorna.
+
+Desde 02/12 o `orc-test-mode` limita a espera por conversão a 2 ms. Uma conversão
+presa gera no RTT `SAADC preso: …` (registradores), é abortada e o bloco é
+descartado (sobe `semg_adc_errors`); `SAADC liberado apos …` indica recuperação e
+`SAADC nao respondeu` indica captura parada até resetar o DK. A causa da conversão
+presa não foi determinada e o `orc-firmware` (BLE) ainda não tem essa proteção.
+
+RTT de 02/12, já com a recuperação: as conversões presas continuam, o aborto libera
+na primeira tentativa e o stream segue, mas cada uma descarta um bloco de 20 ms
+(14 e 4 falhas em janelas de 5 s com 239 e 248 blocos entregues).
+
+**SAADC lido direto (02/12).** O firmware de teste seguinte troca `SAADC preso:` por
+`SAADC sem resposta a START|SAMPLE`. Confira `semg_adc_errors` no `orc_diag.log`. Não testado em hardware.
+
+## Gate RMS do sEMG (SEMG_GATE, 2026-12-02)
+
+| kind | Nome | Payload |
+|---|---|---|
+| `0x0F` | `SEMG_GATE_READ` | resposta de 4 bytes |
+| `0x10` | `SEMG_GATE_WRITE` | 4 bytes, resposta com os valores confirmados; permitido com stream ativo |
+
+Payload v1 (little endian): `versão=1 u8 | flags u8 (b0 ligado) | limiar u16`. O limiar é o
+RMS em PCM16 **depois do ganho**, 1..32767. No boot: desligado, 3520 (220 em PCM12); o
+valor não persiste ao resetar. Janela causal de 100 ms (amostras anteriores ao início da
+sessão contam como zero) e retenção de 100 ms. Fechado, o DK envia zeros: o sinal
+transmitido e gravado perde o trecho, e contrações fracas e o início de cada contração
+são cortados. Os campos `diff_*` do DIAG continuam antes do gate. Firmware sem estes
+comandos responde `-ENOTSUP`.
+
+Na workstation: Configuração → sEMG → **gate por RMS no DK** → **Aplicar gate no DK**.
+Há também um **Gate por RMS** só no gráfico (filtros do gráfico), com limiar nas contagens
+exibidas (padrão 220), desligado por padrão; ele roda depois do passa-banda e do notch e
+não altera a gravação. Como vale sobre a janela visível, os primeiros 100 ms à esquerda
+do gráfico podem aparecer zerados. Firmware não compilado nem testado.
+
+## LINE IN como segundo sEMG (2026-12-02)
+
+**Substituída em 2026-12-03**: `CONFIG_ORC_LINE_IN_SEMG=y` agora põe o sEMG do LINE IN no canal sEMG
+(PGA +25 dB) e o microfone PDM em P1.09/P1.01; ver `docs/pdm-microphone.md` do `orc-test-mode`.
+O texto abaixo é histórico (o RING é o pino 4 do P14, não o 3).
+
+`CONFIG_ORC_LINE_IN_SEMG=y` troca o microfone por um sEMG no LINE IN, como
+referência para comparar com A0/A3. Não compilado, gravado nem testado.
+
+| Item | A0/A3 (SAADC) | LINE IN (codec CS47L63) |
+|---|---|---|
+| Eletrodos | A0 e A3 | TIP (P14 pino 5, E1) e RING (P14 pino 4, E2); referência no SLEEVE/GND (pino 6) |
+| Subtração | L − R | TIP − RING (IN2L − IN2R), saturada em PCM16 |
+| Polarização | nenhuma; referência no GND | nenhuma; acoplamento AC da placa |
+| Passa-banda e notch do sEMG | sim | sim, mesma configuração, estado próprio |
+| Ganho | digital 1..1000× | PGA 0..29 dB (padrão 20) e digital -20..+31 dB (padrão 0), iguais nos dois lados |
+| Gate RMS | sim | sim, mesma configuração; o limiar não é ajustável em separado |
+| Canal no pacote | sEMG | microfone (2000 Hz ECO, 4000 Hz Precision; 8 bits no boot, usar 12) |
+
+No ECO o filtro do codec passa de 100-600 Hz para 0-940 Hz (só anti-alias) e os notches
+do microfone (60/120/180 Hz) são ignorados. O gate por botão (B4) continua existindo e
+deve ficar desligado na comparação. `n` restaura o microfone.
+
+Com eletrodos no corpo, use o notebook só na bateria e sem outros equipamentos ligados à
+rede conectados a ele ou à DK. A pinagem do P14 vem de `docs/analog-microphone.md` e deve
+ser conferida na placa; a impedância de entrada do LINE IN e o corte do acoplamento não
+foram verificados para eletrodos.

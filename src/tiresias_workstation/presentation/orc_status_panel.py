@@ -3,7 +3,7 @@
 ``evaluate_diag`` is pure (no Qt) so the thresholds can be unit-tested; the
 widget only paints its rows. Input is the DIAG v1 frame the test firmware pushes
 every 250 ms, so this panel also works while the stream is stopped (mic, IMU and
-link), and shows the sEMG wires once Play starts the SAADC.
+link), and judges the LINE IN sEMG once Play starts.
 """
 
 from dataclasses import dataclass
@@ -12,15 +12,17 @@ import math
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QVBoxLayout, QWidget
 
-from tiresias_workstation.domain.orc import AUDIO_DK_VDD_V, OrcDiag
+from tiresias_workstation.domain.orc import OrcDiag, OrcSensorConfig, line_full_scale_mv
 
 OK, WARN, ERROR, IDLE = "ok", "warn", "error", "idle"
 COLORS = {OK: "#16834a", WARN: "#9c6900", ERROR: "#bd3030", IDLE: "#687580"}
 STALE_S = 1.0
-# |L-R| of 21 SAADC codes (~18 mV) already saturates PCM16 after the 100x gain.
-SEMG_SATURATION_MV = 21 * 3600 / 4096
-# 1600 PCM16 = one SAADC code of L-R difference after (code*16)*100.
-DIFF_PER_CODE = 1600
+DEFAULT_SEMG_GAIN = OrcSensorConfig().semg_gain
+
+
+def saturation_mv(gain: int, pga_db: int) -> float:
+    """Return the |TIP - RING| in millivolts (after DK filters) that saturates PCM16."""
+    return line_full_scale_mv(pga_db) / gain
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +37,9 @@ class StatusRow:
 
 ROW_NAMES = (
     "Link UART · VCOM0 J-Link",
-    "Microfone · CS47L63 IN2L (P14 TIP)",
+    "Microfone · PDM externo (P1.09/P1.01)",
     "IMU · BMI270 (I2C1 0x68)",
-    "sEMG fio L · A0 / P0.04",
-    "sEMG fio R · A3 / P0.07",
-    "sEMG canal 1 · (L − R) × 100",
+    "sEMG · LINE IN (TIP − RING)",
     "sEMG canal 2",
 )
 
@@ -47,11 +47,6 @@ ROW_NAMES = (
 def _dbfs(value: int) -> str:
     """Format a PCM16 magnitude as dBFS."""
     return "−∞" if value <= 0 else f"{20 * math.log10(value / 32768):.1f}"
-
-
-def _volts(code: int) -> float:
-    """Convert a SAADC code to pin volts."""
-    return OrcDiag.code_to_volts(code)
 
 
 def _gate_text(flags: int) -> str:
@@ -65,42 +60,26 @@ def _gate_text(flags: int) -> str:
     return "desligado"
 
 
-def _wire_row(name: str, diag: OrcDiag, ch: int) -> StatusRow:
-    """Classify one sEMG electrode wire from its SAADC min/max/last codes."""
-    gate = _semg_gate(name, diag)
-    if gate:
-        return gate
-    low, high, last = diag.wire_min[ch], diag.wire_max[ch], diag.wire_last[ch]
-    detail = (f"atual {_volts(last):.3f} V · mín {_volts(low):.3f} V · máx {_volts(high):.3f} V · "
-              f"p-p {(_volts(high) - _volts(low)) * 1000:.0f} mV · {diag.semg_samples} amostras")
-    if _volts(high) >= AUDIO_DK_VDD_V:
-        return StatusRow(ERROR, name, "≥ 1,8 V (VDD): use divisor resistivo", detail)
-    if _volts(high) >= AUDIO_DK_VDD_V - 0.1:
-        return StatusRow(WARN, name, "Perto do limite de 1,8 V", detail)
-    if high <= 12:
-        return StatusRow(WARN, name, "≈ 0 V: fio solto ou em curto com GND?", detail)
-    if high - low <= 2:
-        return StatusRow(WARN, name, "Sem variação: eletrodo desconectado?", detail)
-    return StatusRow(OK, name, "Sinal presente", detail)
-
-
 def _semg_gate(name: str, diag: OrcDiag) -> StatusRow | None:
     """Return the shared sEMG state when no wire values can be judged."""
     if diag.semg_simulated:
-        return StatusRow(IDLE, name, "Simulado (CONFIG_ORC_SEMG_SIMULATION)", "Sem leitura física do SAADC.")
+        return StatusRow(IDLE, name, "Simulado (CONFIG_ORC_SEMG_SIMULATION)", "Sem leitura física do LINE IN.")
     if not diag.semg_ready:
-        return StatusRow(ERROR, name, "SAADC/TIMER0 não inicializado", "Veja o log RTT do DK (semg_adc).")
+        return StatusRow(ERROR, name, "sEMG não inicializado", "Veja o log RTT do DK (semg_line).")
     if diag.semg_adc_errors:
         return StatusRow(ERROR, name, f"{diag.semg_adc_errors} falha(s) de conversão", "Veja o log RTT do DK.")
     if diag.semg_samples == 0:
         if diag.streaming:
-            return StatusRow(ERROR, name, "Sem amostras com stream ativo", "O timer do SAADC não iniciou.")
-        return StatusRow(IDLE, name, "Parado: pressione Play para amostrar", "O SAADC só roda durante o stream.")
+            detail = ("A captura parou: I2S do LINE IN sem amostras. Veja o log RTT."
+                      if diag.semg_running else "A época de captura não iniciou: confira o microfone PDM.")
+            return StatusRow(ERROR, name, "Sem amostras com stream ativo", detail)
+        return StatusRow(IDLE, name, "Parado: pressione Play para amostrar", "O sEMG só roda durante o stream.")
     return None
 
 
 def evaluate_diag(diag: OrcDiag | None, age_s: float, connected: bool,
-                  previous: OrcDiag | None = None, error: str = "") -> list[StatusRow]:
+                  previous: OrcDiag | None = None, error: str = "",
+                  gain: int = DEFAULT_SEMG_GAIN) -> list[StatusRow]:
     """Classify every sensor and channel of the latest DIAG.
 
     Args:
@@ -109,12 +88,13 @@ def evaluate_diag(diag: OrcDiag | None, age_s: float, connected: bool,
         connected: Whether the UART session is confirmed.
         previous: The DIAG shown before, to detect new link errors.
         error: Last DIAG decode error, if any.
+        gain: sEMG digital gain confirmed by the DK; DIAG does not carry it.
 
     Returns:
         One row per entry of ``ROW_NAMES``, in that order.
     """
-    link, mic, imu, wire_l, wire_r, diff, ch2 = ROW_NAMES
-    unused = StatusRow(IDLE, ch2, "Desativado", "Firmware de 1 canal diferencial (3 fios: L, R e GND).")
+    link, mic, imu, diff, ch2 = ROW_NAMES
+    unused = StatusRow(IDLE, ch2, "Desativado", "Firmware de 1 canal: TIP, RING e SLEEVE (referência).")
     if not connected:
         return [StatusRow(IDLE, link, "Desconectado", "Conecte o receptor ORC · UART modo teste em Devices.")] + [
             StatusRow(IDLE, name, "Sem dados", "") for name in ROW_NAMES[1:-1]] + [unused]
@@ -137,18 +117,18 @@ def evaluate_diag(diag: OrcDiag | None, age_s: float, connected: bool,
     else:
         rows.append(StatusRow(OK, link, "Ativo", link_detail))
 
-    mic_detail = (f"PGA {diag.pga_db} dB · pico {_dbfs(diag.mic_peak)} dBFS · RMS {_dbfs(diag.mic_rms)} dBFS · "
+    mic_detail = (f"pico {_dbfs(diag.mic_peak)} dBFS · RMS {_dbfs(diag.mic_rms)} dBFS · "
                   f"{diag.audio_blocks} blocos em {diag.window_ms} ms · gate {_gate_text(diag.gate_flags)}")
     if not diag.codec_ready:
-        rows.append(StatusRow(ERROR, mic, "Codec/I2S com falha", mic_detail))
+        rows.append(StatusRow(ERROR, mic, "Captura de áudio com falha (PDM/codec)", mic_detail))
     elif diag.audio_blocks == 0:
-        rows.append(StatusRow(ERROR, mic, "Sem blocos de áudio I2S", mic_detail))
+        rows.append(StatusRow(ERROR, mic, "Sem blocos de áudio PDM", mic_detail))
     elif diag.audio_gaps:
         rows.append(StatusRow(WARN, mic, f"{diag.audio_gaps} falha(s) de captura", mic_detail))
     elif diag.mic_peak <= 1:
-        rows.append(StatusRow(WARN, mic, "Silêncio absoluto: mic sem sinal/alimentação?", mic_detail))
+        rows.append(StatusRow(WARN, mic, "Silêncio absoluto: alimentação, CLK/DATA ou L/R do mic?", mic_detail))
     elif diag.mic_peak >= 32000:
-        rows.append(StatusRow(WARN, mic, "Clipping: reduza o PGA (VOL−)", mic_detail))
+        rows.append(StatusRow(WARN, mic, "Clipping: reduza o ganho digital (VOL−)", mic_detail))
     else:
         rows.append(StatusRow(OK, mic, "Sinal presente", mic_detail))
 
@@ -165,18 +145,18 @@ def evaluate_diag(diag: OrcDiag | None, age_s: float, connected: bool,
     else:
         rows.append(StatusRow(OK, imu, "Lendo a 50 Hz", imu_detail))
 
-    rows.append(_wire_row(wire_l, diag, 0))
-    rows.append(_wire_row(wire_r, diag, 1))
-
     gate = _semg_gate(diff, diag)
     diff_detail = (f"atual {diag.diff_last:+d} · pico |{diag.diff_peak}| PCM16 · saturações {diag.diff_saturated} · "
-                   "ganho digital 100× (+40 dB)")
+                   f"PGA {diag.pga_db} dB · ganho digital {gain}× ({20 * math.log10(gain):+.0f} dB)")
     if gate:
         rows.append(gate)
     elif diag.diff_saturated:
-        rows.append(StatusRow(WARN, diff, f"Saturando: |L − R| > ~{SEMG_SATURATION_MV:.0f} mV", diff_detail))
-    elif diag.diff_peak < DIFF_PER_CODE:
-        rows.append(StatusRow(WARN, diff, "Diferença nula: L e R no mesmo potencial?", diff_detail))
+        rows.append(StatusRow(
+            WARN, diff, f"Saturando: diferença > ~{saturation_mv(gain, diag.pga_db):.1f} mV ou um fio > "
+            f"{line_full_scale_mv(diag.pga_db):.1f} mV", diff_detail))
+    elif diag.diff_peak < gain:
+        # Less than one converter step of the difference.
+        rows.append(StatusRow(WARN, diff, "Diferença nula: TIP e RING no mesmo potencial?", diff_detail))
     else:
         rows.append(StatusRow(OK, diff, "Sinal presente", diff_detail))
     rows.append(unused)
@@ -234,7 +214,8 @@ class OrcStatusPanel(QFrame):
         self._previous = None
         self._shown = None
 
-    def show_diag(self, diag: OrcDiag | None, age_s: float, connected: bool, error: str = "") -> None:
+    def show_diag(self, diag: OrcDiag | None, age_s: float, connected: bool, error: str = "",
+                  gain: int = DEFAULT_SEMG_GAIN) -> None:
         """Evaluate and paint the latest DIAG; cheap when nothing changed.
 
         Called by the ORC screen's 20 Hz UI timer on the Qt thread.
@@ -244,12 +225,13 @@ class OrcStatusPanel(QFrame):
             age_s: Seconds since the DIAG was received by the PC.
             connected: Whether the UART session is confirmed.
             error: Last DIAG decode error, shown while no fresh DIAG exists.
+            gain: sEMG digital gain confirmed by the DK.
         """
         if not connected:
             self._previous = self._shown = None
         elif diag is not None and diag is not self._shown:
             self._previous, self._shown = self._shown, diag
-        rows = evaluate_diag(diag, age_s, connected, self._previous, error)
+        rows = evaluate_diag(diag, age_s, connected, self._previous, error, gain)
         # The first row is the link: it explains why the others are missing.
         self._arrange(tuple(i for i, row in enumerate(rows) if i == 0 or row.level != IDLE))
         for (cell, dot, state, detail), row in zip(self._cells, rows):

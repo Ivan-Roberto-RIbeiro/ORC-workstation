@@ -101,11 +101,13 @@ class TimelineWidget(QWidget):
         self._cache: QPixmap | None = None
         self._cache_key: tuple | None = None
         self._revision = 0
+        self._semg_display: tuple | None = None
 
     def set_dataset(self, dataset: OrcAnalysisDataset | None) -> None:
         """Bind a dataset, reset zoom to the full recording and cache the vertical ranges."""
         self._revision += 1
         self._dataset = dataset
+        self._semg_display = None
         self._selection = None
         self._active = -1
         self._cursor_s = None
@@ -121,10 +123,33 @@ class TimelineWidget(QWidget):
         imu = np.concatenate([dataset.pitch_deg, dataset.roll_deg, dataset.yaw_deg])
         self._ranges = (
             max(16.0, float(np.max(np.abs(dataset.mic))) * 1.1),
-            max(100.0, float(np.max(np.abs(dataset.semg_ch1))) * 1.1),
+            self._semg_range(),
             max(25.0, float(np.max(np.abs(imu))) * 1.15),
         )
         self.update()
+
+    def set_semg_display(self, series: tuple | None) -> None:
+        """Draw other sEMG traces than the dataset's, keeping zoom, selection and data.
+
+        Args:
+            series: ``(ch1, ch2, ch1_envelope, ch2_envelope)`` aligned to the
+                dataset timeline, or ``None`` to draw the dataset again. A new
+                dataset also drops it.
+        """
+        self._semg_display = series
+        self._revision += 1
+        if self._dataset is not None and len(self._dataset.t_s):
+            self._ranges = (self._ranges[0], self._semg_range(), self._ranges[2])
+        self.update()
+
+    def _semg_series(self) -> tuple:
+        """Return the sEMG traces and envelopes currently drawn."""
+        ds = self._dataset
+        return self._semg_display or (ds.semg_ch1, ds.semg_ch2, ds.semg1_rms_env, ds.semg2_rms_env)
+
+    def _semg_range(self) -> float:
+        """Return the half height of the sEMG axis in PCM units."""
+        return max(100.0, float(np.max(np.abs(self._semg_series()[0]))) * 1.1)
 
     def set_class_colors(self, colors: dict[str, str]) -> None:
         """Replace the class-to-color map and repaint the labels."""
@@ -451,10 +476,11 @@ class TimelineWidget(QWidget):
         self._series(painter, rects[0], ds.mic, ds, -mic_max, mic_max, QColor(217, 119, 6, 125), 1.0)
         self._series(painter, rects[0], ds.mic_rms_env, ds, -mic_max, mic_max, QColor("#b45309"), 1.8)
         self._labels(painter, rects[0], f"+{mic_max:.0f}", "0", f"-{mic_max:.0f}")
-        self._series(painter, rects[1], ds.semg_ch1, ds, -emg_max, emg_max, QColor(13, 148, 136, 110), 1.0)
-        if float(np.max(np.abs(ds.semg_ch2))) > 1.0:
-            self._series(painter, rects[1], ds.semg2_rms_env, ds, -emg_max, emg_max, QColor("#7c3aed"), 1.4)
-        self._series(painter, rects[1], ds.semg1_rms_env, ds, -emg_max, emg_max, QColor("#0f766e"), 2.0)
+        semg1, semg2, env1, env2 = self._semg_series()
+        self._series(painter, rects[1], semg1, ds, -emg_max, emg_max, QColor(13, 148, 136, 110), 1.0)
+        if float(np.max(np.abs(semg2))) > 1.0:
+            self._series(painter, rects[1], env2, ds, -emg_max, emg_max, QColor("#7c3aed"), 1.4)
+        self._series(painter, rects[1], env1, ds, -emg_max, emg_max, QColor("#0f766e"), 2.0)
         self._labels(painter, rects[1], f"+{emg_max:.0f}", "0", f"-{emg_max:.0f}")
         self._series(painter, rects[2], ds.pitch_deg, ds, -imu_max, imu_max, QColor("#2563eb"), 1.7)
         self._series(painter, rects[2], ds.roll_deg, ds, -imu_max, imu_max, QColor("#16a34a"), 1.5)

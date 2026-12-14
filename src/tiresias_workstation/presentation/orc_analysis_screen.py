@@ -17,6 +17,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSignalBlocker, Qt, Slot
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -45,6 +46,7 @@ from tiresias_workstation.application.orc_ml_analyzer import (
     OrcLabeledSegment,
     OrcMLReport,
     check_ml_readiness,
+    compute_rms_envelope,
     dataset_from_snapshot,
     export_ml_c_header,
     export_ml_csv,
@@ -57,6 +59,7 @@ from tiresias_workstation.application.orc_ml_analyzer import (
     save_segment_labels,
     train_and_evaluate_ml,
 )
+from tiresias_workstation.application.orc_semg_filter import remove_mains
 from tiresias_workstation.domain.orc import OrcSnapshot
 from tiresias_workstation.presentation.numeric_input import LenientDoubleSpinBox
 from tiresias_workstation.presentation.orc_analysis_widgets import (
@@ -236,6 +239,10 @@ class OrcAnalysisScreen(QWidget):
         self.gain_spin.setSuffix("×")
         self.gain_spin.setToolTip("Volume da reprodução; não altera a gravação")
         self.reset_zoom_button = QPushButton("Ver tudo")
+        self.mains_check = QCheckBox("Notch 60 Hz")
+        self.mains_check.setToolTip(
+            "Só no gráfico: remove deslocamento, 60 Hz e harmônicos do sEMG. "
+            "Cartões, eventos, ML e exportação continuam com o sinal gravado.")
         self.video_toggle_button = QPushButton(VIDEO_BUTTON_TEXT)
         self.video_toggle_button.setCheckable(True)
         self.video_toggle_button.setToolTip("Abrir ou fechar o painel de vídeo (● indica vídeo carregado)")
@@ -245,6 +252,7 @@ class OrcAnalysisScreen(QWidget):
         selection_bar.addWidget(self.metrics_caption)
         selection_bar.addWidget(self.reset_zoom_button)
         selection_bar.addWidget(self.video_toggle_button)
+        selection_bar.addWidget(self.mains_check)
         layout.addLayout(selection_bar)
         layout.addLayout(self._build_label_controls())
 
@@ -293,6 +301,7 @@ class OrcAnalysisScreen(QWidget):
         self.gain_spin.valueChanged.connect(self.playback.set_gain)
         self.reset_zoom_button.clicked.connect(self.timeline.reset_zoom)
         self.video_toggle_button.toggled.connect(self._toggle_video_panel)
+        self.mains_check.toggled.connect(self._update_mains_display)
         self.video_player.position_changed.connect(self._on_video_position)
         self.video_player.video_changed.connect(self._on_video_changed)
         return page
@@ -496,6 +505,7 @@ class OrcAnalysisScreen(QWidget):
         self._save_classes()
         self._refresh_classes_ui()
         self.timeline.set_dataset(dataset)
+        self._update_mains_display()
         summary = (
             f"{dataset.name} · {dataset.profile} · {dataset.duration_s:.2f} s · "
             f"Mic {dataset.mic_rate_hz} Hz ({dataset.mic_bits} bit) · "
@@ -507,6 +517,18 @@ class OrcAnalysisScreen(QWidget):
         self._show_metrics(None)
         if problem:
             QMessageBox.warning(self, "Rótulos não carregados", problem)
+
+    @Slot()
+    def _update_mains_display(self) -> None:
+        """Show the sEMG traces with or without mains removal; the dataset is not changed."""
+        ds = self._dataset
+        if not self.mains_check.isChecked() or ds is None or len(ds.t_s) == 0:
+            self.timeline.set_semg_display(None)
+            return
+        limit = ds.semg_rate_hz / 2
+        ch1, ch2 = (remove_mains(ch, ds.mic_rate_hz, limit) for ch in (ds.semg_ch1, ds.semg_ch2))
+        self.timeline.set_semg_display(
+            (ch1, ch2, compute_rms_envelope(ch1, ds.mic_rate_hz), compute_rms_envelope(ch2, ds.mic_rate_hz)))
 
     def _set_selected_label(self, index: int) -> None:
         """Remember which label Remove and Relabel act on, and enable them only for a real one.

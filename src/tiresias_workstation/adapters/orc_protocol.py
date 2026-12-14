@@ -11,7 +11,7 @@ import struct
 import lz4.block
 
 from tiresias_workstation.domain.orc import (
-    OrcDiag, OrcFeatures, OrcLayout, OrcPacket, OrcSensorConfig, OrcSettings, packed_size,
+    OrcDiag, OrcFeatures, OrcLayout, OrcPacket, OrcSemgDkFilter, OrcSemgDkGate, OrcSensorConfig, OrcSettings, packed_size,
 )
 
 ORC_SERVICE_UUID = "12345678-1234-5678-1234-56789abcdef0"
@@ -228,15 +228,66 @@ def encode_orc_settings(settings: OrcSettings) -> bytes:
 ORC_DIAG_KEY = "orc-uart-diag"
 # Not a GATT UUID: UART test-mode per-sensor configuration (CONFIG_READ/CONFIG_WRITE).
 ORC_CONFIG_KEY = "orc-uart-config"
+# Not a GATT UUID: UART test-mode sEMG filters (SEMG_FILTER_READ/SEMG_FILTER_WRITE).
+ORC_SEMG_FILTER_KEY = "orc-uart-semg-filter"
+SEMG_FILTER_V1 = struct.Struct("<BBHH")
+# Not a GATT UUID: UART test-mode sEMG RMS gate (SEMG_GATE_READ/SEMG_GATE_WRITE).
+ORC_SEMG_GATE_KEY = "orc-uart-semg-gate"
+SEMG_GATE_V1 = struct.Struct("<BBH")
 CONFIG_V1 = struct.Struct("<BBHBbBBHHBBH")
 
 
 def encode_orc_sensor_config(config: OrcSensorConfig) -> bytes:
     """Encode the 16-byte CONFIG v1 request after range validation."""
     config.validate()
-    return CONFIG_V1.pack(1, config.mic_bits, config.mic_rate_hz, config.mic_pga_db, config.mic_digital_db,
+    return CONFIG_V1.pack(1, config.mic_bits, config.mic_rate_hz, config.line_pga_db, config.mic_digital_db,
                           config.semg_bits, config.imu_rate_hz, config.semg_rate_hz, config.semg_gain,
                           config.accel_range_g, 0, config.gyro_range_dps)
+
+
+def encode_orc_semg_filter(config: OrcSemgDkFilter) -> bytes:
+    """Encode the 6-byte sEMG filter v1 request after range validation."""
+    config.validate()
+    flags = (1 if config.bandpass else 0) | (2 if config.notch else 0)
+    return SEMG_FILTER_V1.pack(1, flags, config.low_hz, config.high_hz)
+
+
+def decode_orc_semg_filter(data: bytes) -> OrcSemgDkFilter:
+    """Decode and validate the DK's sEMG filter v1 readback.
+
+    Raises:
+        ValueError: For a wrong size, version, unknown flag or out-of-range cut-off.
+    """
+    if len(data) != SEMG_FILTER_V1.size:
+        raise ValueError("Filtro sEMG do DK deve ter 6 bytes.")
+    version, flags, low, high = SEMG_FILTER_V1.unpack(data)
+    if version != 1 or flags & ~3:
+        raise ValueError("Versão de filtro sEMG do DK não suportada.")
+    config = OrcSemgDkFilter(bool(flags & 1), bool(flags & 2), low, high)
+    config.validate()
+    return config
+
+
+def encode_orc_semg_gate(config: OrcSemgDkGate) -> bytes:
+    """Encode the 4-byte sEMG gate v1 request after range validation."""
+    config.validate()
+    return SEMG_GATE_V1.pack(1, 1 if config.enabled else 0, config.threshold)
+
+
+def decode_orc_semg_gate(data: bytes) -> OrcSemgDkGate:
+    """Decode and validate the DK's sEMG gate v1 readback.
+
+    Raises:
+        ValueError: For a wrong size, version, unknown flag or out-of-range threshold.
+    """
+    if len(data) != SEMG_GATE_V1.size:
+        raise ValueError("Gate sEMG do DK deve ter 4 bytes.")
+    version, flags, threshold = SEMG_GATE_V1.unpack(data)
+    if version != 1 or flags & ~1:
+        raise ValueError("Versão de gate sEMG do DK não suportada.")
+    config = OrcSemgDkGate(bool(flags & 1), threshold)
+    config.validate()
+    return config
 
 
 def decode_orc_sensor_config(data: bytes) -> OrcSensorConfig:
@@ -251,24 +302,33 @@ def decode_orc_sensor_config(data: bytes) -> OrcSensorConfig:
     config.validate()
     return config
 DIAG_V1 = struct.Struct("<BBIHBBHHHHHHhhhHHHH6HhHHHIIII")
+# v2 appends six u32 link counters: overrun, other line errors, CRC, format, RX ring overflow, RX bytes.
+DIAG_V2_LINK = struct.Struct("<6I")
+DIAG_V2_SIZE = DIAG_V1.size + DIAG_V2_LINK.size
 
 
 def decode_orc_diag(data: bytes) -> OrcDiag:
-    """Decode the 72-byte DIAG v1 payload of the UART test-mode firmware.
+    """Decode a DIAG payload of the UART test-mode firmware.
+
+    v1 is 72 bytes. v2 (96 bytes) keeps the v1 layout and appends the host -> DK
+    link counters; for v1 those fields stay ``None``.
 
     Raises:
-        ValueError: For another size or version, or out-of-range SAADC codes.
+        ValueError: For a size that does not match its version, an unknown version,
+            or out-of-range SAADC codes.
     """
-    if len(data) != DIAG_V1.size:
-        raise ValueError("DIAG ORC UART deve ter 72 bytes.")
-    (version, flags, uptime, window, pga, gate_flags, blocks, gaps, peak, rms, imu_ok, imu_bad,
+    sizes = {1: DIAG_V1.size, 2: DIAG_V2_SIZE}
+    if not data or sizes.get(data[0]) != len(data):
+        raise ValueError("DIAG ORC UART deve ter 72 bytes (v1) ou 96 bytes (v2).")
+    version = data[0]
+    link = DIAG_V2_LINK.unpack_from(data, DIAG_V1.size) if version == 2 else (None,) * 6
+    (_, flags, uptime, window, pga, gate_flags, blocks, gaps, peak, rms, imu_ok, imu_bad,
      pitch, roll, yaw, age, samples, adc_errors, drops, l_last, l_min, l_max, r_last, r_min, r_max,
-     diff_last, diff_peak, diff_sat, slab_drops, tx_frames, tx_dropped, rx_frames, rx_errors) = DIAG_V1.unpack(data)
-    if version != 1:
-        raise ValueError("Versão de DIAG ORC UART não suportada.")
+     diff_last, diff_peak, diff_sat, slab_drops, tx_frames, tx_dropped, rx_frames,
+     rx_errors) = DIAG_V1.unpack_from(data)
     if max(l_last, l_min, l_max, r_last, r_min, r_max) > 4095 or pga > 29:
         raise ValueError("DIAG ORC UART fora da faixa.")
     return OrcDiag(*(bool(flags & (1 << bit)) for bit in range(8)), uptime, window, pga, gate_flags, blocks, gaps,
                    peak, rms, imu_ok, imu_bad, pitch, roll, yaw, age, samples, adc_errors, drops,
                    (l_last, r_last), (l_min, r_min), (l_max, r_max), diff_last, diff_peak, diff_sat, slab_drops,
-                   tx_frames, tx_dropped, rx_frames, rx_errors)
+                   tx_frames, tx_dropped, rx_frames, rx_errors, *link)

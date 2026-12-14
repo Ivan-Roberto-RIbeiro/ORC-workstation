@@ -254,11 +254,11 @@ class OrcSensorConfig:
     Attributes:
         mic_rate_hz: 2000 (ECO FIR chain) or 4000 (Precision chain).
         mic_bits: Signed microphone width on the wire, 8..16.
-        mic_pga_db: CS47L63 IN2L analog PGA, 0..29 dB (VOL+/VOL- also change it).
-        mic_digital_db: CS47L63 IN2L_VOL digital volume, -20..+31 dB.
-        semg_rate_hz: SAADC rate per channel, 250..2500 Hz in 50 Hz steps.
+        line_pga_db: CS47L63 LINE IN analog PGA (sEMG TIP and RING), 0..29 dB.
+        mic_digital_db: PDM microphone digital gain, -20..+20 dB (VOL+/VOL- also change it).
+        semg_rate_hz: sEMG rate, 250..2500 Hz in 50 Hz steps.
         semg_bits: Signed (L - R) width on the wire, 8..16.
-        semg_gain: Digital (L - R) multiplier, 1..1000 (100 = +40 dB).
+        semg_gain: Digital (L - R) multiplier after the PGA, 1..1000.
         imu_rate_hz: BMI270 polling rate, 25/50/100 Hz.
         accel_range_g: Accelerometer full scale, +-2/4/8/16 g.
         gyro_range_dps: Gyroscope full scale, +-125..2000 dps.
@@ -266,11 +266,11 @@ class OrcSensorConfig:
 
     mic_rate_hz: int = 2000
     mic_bits: int = 8
-    mic_pga_db: int = 20
+    line_pga_db: int = 25
     mic_digital_db: int = 0
     semg_rate_hz: int = 1500
     semg_bits: int = 12
-    semg_gain: int = 100
+    semg_gain: int = 1
     imu_rate_hz: int = 50
     accel_range_g: int = 8
     gyro_range_dps: int = 1000
@@ -278,7 +278,7 @@ class OrcSensorConfig:
     def validate(self) -> None:
         """Reject values the firmware would refuse (same ranges as orc_profile.c)."""
         if (self.mic_rate_hz not in MIC_RATES_HZ or not 8 <= self.mic_bits <= 16
-                or not 0 <= self.mic_pga_db <= 29 or not -20 <= self.mic_digital_db <= 31
+                or not 0 <= self.line_pga_db <= 29 or not -20 <= self.mic_digital_db <= 20
                 or not 250 <= self.semg_rate_hz <= 2500 or self.semg_rate_hz % 50
                 or not 8 <= self.semg_bits <= 16 or not 1 <= self.semg_gain <= 1000
                 or self.imu_rate_hz not in IMU_RATES_HZ or self.accel_range_g not in ACCEL_RANGES_G
@@ -296,28 +296,89 @@ class OrcSensorConfig:
         mic = packed_size(self.mic_rate_hz * BLOCK_MS // 1000, self.mic_bits)
         semg = packed_size(self.semg_rate_hz * BLOCK_MS // 1000, self.semg_bits)
         telemetry = packets * (13 + 32 + 8 + mic + semg)
-        return telemetry + 4 * (13 + 72) + 2 * 15
+        # DIAG v2 payload is 96 bytes (v1 was 72); the larger one keeps the estimate safe.
+        return telemetry + 4 * (13 + 96) + 2 * 15
 
     def link_load(self) -> float:
         """Return the estimated fraction of the 115200 baud link (1.0 = full)."""
         return self.link_bytes_per_s() / UART_BYTES_PER_S
 
 
-# SAADC scale with ADC_GAIN_1_6 and the 0.6 V internal reference (firmware app.overlay).
-SAADC_FULL_SCALE_V = 3.6
-SAADC_CODES = 4096
-# Audio DK VDD; the A0/A3 inputs must never exceed it (VDD + 0.3 V absolute maximum).
-AUDIO_DK_VDD_V = 1.8
+@dataclass(frozen=True, slots=True)
+class OrcSemgDkFilter:
+    """Filters the UART test-mode firmware applies to (L - R) before the digital gain.
+
+    They change the samples sent by the DK, and therefore recordings. Values are
+    volatile: the DK boots with both filters on and 20..450 Hz.
+
+    Attributes:
+        bandpass: 4th order Butterworth high-pass at ``low_hz`` and low-pass at ``high_hz``.
+        notch: 60 Hz mains rejection.
+        low_hz: Lower cut-off, 1..1248 Hz.
+        high_hz: Upper cut-off, above ``low_hz`` and at most 1249 Hz. A cut-off at or
+            above 0.49 of the sample rate is left out by the DK.
+    """
+
+    bandpass: bool = True
+    notch: bool = True
+    low_hz: int = 20
+    high_hz: int = 450
+
+    def validate(self) -> None:
+        """Reject values the firmware would refuse (same ranges as semg_filter.h)."""
+        if not 1 <= self.low_hz < self.high_hz <= 1249:
+            raise ValueError("Filtro sEMG: use 1 Hz <= corte inferior < corte superior <= 1249 Hz.")
+
+
+@dataclass(frozen=True, slots=True)
+class OrcSemgDkGate:
+    """RMS gate the UART test-mode firmware applies to sEMG after the digital gain.
+
+    While closed the DK sends zeros, so recordings lose those samples. Values are
+    volatile: the DK boots with the gate off.
+
+    Attributes:
+        enabled: Whether the gate is applied.
+        threshold: RMS over 100 ms in PCM16 units after the gain, 1..32767.
+            The default equals 220 counts of PCM12.
+    """
+
+    enabled: bool = False
+    threshold: int = 3520
+
+    def validate(self) -> None:
+        """Reject values the firmware would refuse."""
+        if not 1 <= self.threshold <= 32767:
+            raise ValueError("Gate sEMG: use um limiar entre 1 e 32767 (PCM16).")
+
+
+# CS47L63 single-ended full scale at 0 dB PGA: 0.5 Vrms sine (DS1249F2, Table 3-3).
+LINE_FULL_SCALE_MV = 500 * 2 ** 0.5
+
+
+def line_full_scale_mv(pga_db: int) -> float:
+    """Return the peak input in millivolts, per LINE IN wire, that clips at ``pga_db``."""
+    return LINE_FULL_SCALE_MV / 10 ** (pga_db / 20)
 
 
 @dataclass(frozen=True, slots=True)
 class OrcDiag:
-    """Per-sensor/per-channel status reported by the UART test-mode firmware (DIAG v1).
+    """Per-sensor/per-channel status reported by the UART test-mode firmware (DIAG v1 or v2).
 
-    Window counters cover ``window_ms`` before ``uptime_ms``. sEMG wire values are
-    SAADC 12-bit codes (index 0 = wire L on A0/P0.04, 1 = wire R on A3/P0.07) and
-    are zero when ``semg_samples`` is zero, because the SAADC only runs while streaming.
+    Window counters cover ``window_ms`` before ``uptime_ms``. The sEMG only runs
+    while streaming. ``wire_*`` keep the DIAG layout and are zero: LINE IN is not read per wire.
     Link counters (``tx_*``, ``rx_*``) are cumulative since DK reset.
+
+    Attributes:
+        rx_overrun: v2 only (``None`` for v1). Host -> DK UARTE overruns: the DK
+            re-armed its 1-byte RX DMA too late, so the loss happened on the DK.
+        rx_line_other: v2 only. Framing, parity or break errors on the DK's RX line.
+        rx_crc_errors: v2 only. Host frames rejected by CRC32.
+        rx_format_errors: v2 only. Host frames with an impossible length or garbage
+            that filled the parser buffer.
+        rx_ring_overflow: v2 only. Times the DK's 512-byte RX ring was full.
+        rx_bytes: v2 only. Bytes the DK's UARTE delivered, modulo 2**32; compare with
+            the bytes the PC wrote to locate losses before the nRF.
     """
 
     streaming: bool
@@ -356,8 +417,9 @@ class OrcDiag:
     tx_dropped: int
     rx_frames: int
     rx_errors: int
-
-    @staticmethod
-    def code_to_volts(code: int) -> float:
-        """Convert a SAADC code to volts at the pin (gain 1/6, 0.6 V reference)."""
-        return code * SAADC_FULL_SCALE_V / SAADC_CODES
+    rx_overrun: int | None = None
+    rx_line_other: int | None = None
+    rx_crc_errors: int | None = None
+    rx_format_errors: int | None = None
+    rx_ring_overflow: int | None = None
+    rx_bytes: int | None = None

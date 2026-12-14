@@ -63,14 +63,19 @@ def read_for(port: QSerialPort, seconds: float) -> bytes:
 
 
 def describe_diag(payload: bytes) -> str:
-    """Summarize the DIAG v1 flags without the workstation package."""
-    if len(payload) != 72 or payload[0] != 1:
+    """Summarize DIAG v1/v2 flags (and v2 host -> DK link counters) without the workstation package."""
+    if (len(payload), payload[:1]) not in ((72, b"\x01"), (96, b"\x02")):
         return f"DIAG inesperado ({len(payload)} B)"
     flags = payload[1]
     names = ("stream", "precision", "codec", "saadc", "saadc_rodando", "imu", "imu_valida", "semg_sim")
     on = [name for bit, name in enumerate(names) if flags & (1 << bit)]
     uptime = struct.unpack_from("<I", payload, 2)[0]
-    return f"uptime {uptime / 1000:.1f} s · flags: {', '.join(on) or 'nenhuma'}"
+    text = f"uptime {uptime / 1000:.1f} s · flags: {', '.join(on) or 'nenhuma'}"
+    if payload[0] == 2:
+        overrun, line, crc, fmt, ring, rx_bytes = struct.unpack_from("<6I", payload, 72)
+        text += (f" · rx DK: bytes={rx_bytes} overrun={overrun} linha={line} crc={crc} "
+                 f"formato={fmt} anel={ring}")
+    return text
 
 
 def probe(info: QSerialPortInfo, baud: int) -> None:

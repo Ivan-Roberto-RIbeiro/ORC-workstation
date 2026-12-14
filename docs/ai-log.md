@@ -1,5 +1,637 @@
 # Registro de intervenções de IA
 
+## 2026-12-04 — Script MATLAB de ruído em standby (Claude Sonnet 5.5)
+
+- Solicitação: código MATLAB para analisar o ruído em standby do MIC e do sEMG, com uma
+  figura no tempo e outra com o espectro.
+- Criado `scripts/matlab/analise_ruido_standby.m`; alterado só este registro além dele.
+- Entrada: `.mat` da workstation (`mic_pcm<bits>`, `semg_raw(:,1)`, taxas, bits, `block_ms`).
+  Blocos perdidos (NaN no sEMG) também são mascarados no MIC. Saída em LSB, sem conversão a volts.
+- Parâmetros novos do script (não havia antes): descarte inicial 0,5 s; segmento do Welch
+  1,0 s (resolução 1 Hz), Hann, 50 % de sobreposição; rede 60 Hz, faixa de ±2 Hz por harmônica.
+- Bibliotecas: MATLAB R2018b ou mais novo (`yline`, `xline`, `sgtitle`), sem toolbox. Nenhuma
+  versão de MATLAB verificada. Sem impacto em firmware, gateway ou no app.
+- Verificações: leitura de `build_mat_payload`; a conta (RMS, pico a pico, fração na rede)
+  reproduzida em Python com SciPy nas gravações de `Documents`; `git diff --check`.
+  O `.m` **não foi executado** (sem MATLAB/Octave na máquina).
+- Observado: em `sessao_orc_2000Hz_20261203_143112_869098.mat` (não confirmado como standby),
+  após 0,5 s o MIC de 8 bits é constante e o sEMG tem RMS de 215 LSB, ~100 % na faixa da rede,
+  com pico em 180 Hz. Pendente: gravar standby, de preferência com MIC em 16 bits, e rodar o script.
+
+## 2026-12-03 — Microfone PDM DMM-3526-B-R no P15 (Claude Opus 5.5)
+
+- Solicitação: configurar a DK para um microfone MEMS PDM "DMM 3256 BR" (assumido DMM-3526-B-R)
+  na entrada digital de áudio.
+- `orc-test-mode`: `src/drivers/cs47l63_reg_conf.h`, `src/modules/board_audio.c/.h`,
+  `src/modules/orc_controls.c` (log), `src/modules/Kconfig.uart_link`, `prj.conf`, `app.overlay`
+  (comentário), `docs/pdm-microphone.md` (novo), `docs/analog-microphone.md`,
+  `docs/uart-test-mode.md`, `docs/contexto-tecnico.md`, `context_prompt.md`.
+  `ORC-workstation`: só `docs/orc.md` e este registro.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| `CONFIG_ORC_PDM_MIC` | não existia | y no `prj.conf` (padrão n) | pedido |
+| `CONFIG_ORC_PDM_MIC_LR_VDD` | não existia | n | L/R em GND = IN2R |
+| Entrada do codec | IN2L analógica (P14) | IN2R PDM (P15) | P15 é ligado ao IN2 |
+| INPUT2_CONTROL1 | 0x00050000 | 0x00030021 (2,048 MHz) | faixa e ciclo do microfone |
+| MICBIAS_CTRL5 | não escrito | 0x00000722 (1C = VDD_A, 1,8 V) | alimentação no P15 pino 1 |
+| Ganho | PGA 20 dB, digital 0 dB | digital 0 dB | PGA não atua em PDM |
+| VOL−/VOL+ | PGA ±1 dB | digital ±1 dB | idem |
+
+- Sem mudança em filtros, taxas, gate, protocolo e sEMG A0/A3. NCS v3.3.0, sem biblioteca nova.
+  `orc-firmware` (BLE) e gateway não alterados: sincronização pendente se quiser PDM neles.
+- Verificações: datasheets, esquema PCA10121 1.0.0 em imagem, leitura do código, `git diff --check`.
+  Não compilado, gravado nem testado. Pendente: compilar, gravar, conferir RTT e sinal no P15.
+
+## 2026-12-03 — ASP1 e PDM externo (P15) com LINE IN (Claude Opus 5.5)
+
+- Perguntas: o que é e onde vai ligado o ASP1; se P15/PDM2 e LINE IN podem operar juntos.
+- Fontes: PCA10121 1.0.0, folhas 1, 2, 4, 6 e 8 (em imagem); CS47L63 DS1249F2, p. 24-36;
+  driver Cirrus do NCS v3.3.0; `cs47l63_reg_conf.h` e `board_audio.c` do firmware.
+- Respostas: ASP1 é o I2S do codec, ligado ao I2S0 do nRF. P15 é PDM2/IN2 e LINE IN é IN2
+  analógico; `IN2_MODE` vale para o par L/R, logo não operam simultaneamente.
+  PDM1/IN1 com LINE IN/IN2 é compatível.
+- Esclarece pendência de 2026-12-02: PDM2 vai ao P15 e PDM1 ao microfone da placa (folha 1).
+- Alterada só esta entrada. Código, parâmetros, bibliotecas e outros projetos inalterados.
+  Nada compilado, medido ou testado em hardware.
+
+## 2026-12-03 — Datasheet do CS47L63 (Claude Opus 5.5)
+
+- Solicitação: obter o datasheet usado na análise das entradas do codec.
+- Adicionado `hardware/datasheets/CS47L63_DS1249F2.pdf` (DS1249F2, 207 páginas, Cirrus Logic:
+  https://statics.cirrus.com/pubs/proDatasheet/CS47L63_DS1249F2.pdf).
+- Seção 5.1.1 (p. 170): entradas analógicas polarizadas em VREF, capacitor de bloqueio DC em
+  cada pino usado (1 µF) e 10,5 kΩ de impedância no exemplo. P. 31-32: `INnx_SRC` 00 = diferencial.
+- Código, parâmetros, bibliotecas e protocolos inalterados; firmware e gateway sem mudança.
+- Verificação: leitura do texto do PDF (PySide6.QtPdf). Nada compilado ou testado.
+
+## 2026-12-03 — Localização física de TP1 a TP6 e do P14
+
+- Pergunta: onde os pontos de teste foram encontrados.
+- Fonte: `PCA10121_Schematic_And_PCB.pdf` 1.0.0, folha 4 (ligações) e páginas 19 e 24 do
+  PDF (layout), vistas em imagem (PySide6.QtPdf da `.venv`).
+- TP1 a TP6: face de baixo, duas fileiras (TP6/TP4/TP2 e TP5/TP3/TP1), junto ao furo do
+  canto onde, na face de cima, está o codec. P14: face de cima, entre os jacks, com
+  serigrafia LINE RING, LINE TIP e GND; o pino 1 fica do lado da borda da placa.
+- Alterada só esta entrada; código e parâmetros inalterados. Placa física não conferida.
+
+## 2026-12-03 — LINE IN volta ao microfone (Claude Opus 5.5)
+
+- Solicitação: voltar o line in para o microfone, para testá-lo sem o sEMG.
+- `orc-test-mode`: `prj.conf`, `src/modules/Kconfig.uart_link`, `docs/uart-test-mode.md`,
+  `docs/analog-microphone.md`, `context_prompt.md`. `ORC-workstation`: só `docs/orc.md`,
+  `docs/semg-front-end.md` e este registro.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| `CONFIG_ORC_LINE_IN_SEMG` | y | n (`prj.conf` e padrão) | pedido; no `prj.conf` para o `.config` do build antigo não manter y |
+| Entradas do codec | IN2L − IN2R | IN2L (TIP) nos dois slots I2S | microfone mono |
+| FIR padrão ECO | 0-940 Hz | 100-600 Hz | banda do microfone |
+| Notches 60/120/180 Hz | ignorados | ativos | microfone |
+| Filtros e gate do sEMG no canal | ativos | não aplicados | microfone |
+| PGA / digital | 20 / 0 dB | inalterados | |
+
+- O código do sEMG no line in foi mantido. sEMG por A0/A3, protocolo, bibliotecas (NCS v3.3.0)
+  e código da workstation inalterados. `orc-firmware` (BLE) e gateway não afetados.
+- Verificações: leitura dos trechos condicionais e `git diff --check`. Não compilado, gravado
+  nem testado em hardware. Pendente: compilar, gravar e testar o microfone em P14 pino 5 (TIP).
+
+## 2026-12-02 — Número de canais do codec
+
+- Pergunta: se o codec só recebe sinal estéreo. Resposta: não; são quatro entradas (IN1L/R e
+  IN2L/R), mas o LINE IN da DK expõe duas e o I2S usado hoje transporta dois canais.
+- Fontes: folha 4 do PCA10121 e registradores do driver CS47L63 (NCS v3.3.0). Quatro canais
+  no mesmo I2S (dois de 16 bits por palavra de 32) é hipótese, não verificada.
+- Alterada só esta entrada; parâmetros e outros projetos inalterados. Nada testado.
+
+## 2026-12-02 — Headers ligados ao codec de áudio
+
+- Pergunta: se o codec está em algum header e se só tem LINE IN e microfone embutido.
+- Fonte: folhas 2, 4, 6 e 8 do PCA10121 1.0.0, vistas em imagem (PySide6.QtPdf da `.venv`).
+- Resposta: P14 (analógico: fone e LINE IN), P15 (PDM externo), P11 (I2S/I2C auxiliares)
+  e P5 (I2S/SPI/controle, depuração), todos digitais salvo o P14. P10 é para codec externo.
+  IN1L/IN1R analógicas existem só em TP1 a TP4; IN2LN/IN2RN, em TP5/TP6.
+- Limitação: a folha 1 (ligação de PDM1/PDM2 ao P15 e ao microfone) não foi vista em imagem.
+- Alterada só esta entrada; parâmetros e bibliotecas inalterados. Nada medido ou compilado.
+
+## 2026-12-02 — Entradas do codec para os eletrodos
+
+- Pergunta: em quais portas ligar eletrodos para o sinal ir ao CS47L63.
+- Fonte: folhas 4 e 8 do PCA10121 1.0.0, vistas em imagem (PySide6.QtPdf da `.venv`),
+  e fonte e `.config` do `orc-test-mode`.
+- Resposta: LINE IN, P14 pino 5 (TIP/IN2LP), pino 4 (RING/IN2RP) e pino 6 (GND), ou J7.
+  TP1 a TP4 (IN1) só com solda, componentes externos e firmware novo. A0 a A5 não vão ao codec.
+- Corrige resposta anterior: o IN2R não está livre no `orc-test-mode`
+  (`CONFIG_ORC_LINE_IN_SEMG=y` no build existente). O microfone não é usado nesse modo.
+- Pendência: `orc-test-mode` ainda cita RING no pino 3, que é OUTN do fone; o certo é o 4.
+- Alterada só esta entrada; parâmetros e bibliotecas inalterados. Nada medido ou compilado.
+
+## 2026-12-02 — sEMG: ganho 4, média de 16 e sem leitura por fio (Claude Opus 5.5)
+
+- Solicitação: usuário aprovou as três mudanças para baixar o piso de ruído (pico ~1 mV estável
+  no `orc_diag.log`, 23:00-23:07); manter A0/A3 sem peça externa.
+- `orc-test-mode`: `semg_adc.c/.h`, `docs/uart-test-mode.md`. `ORC-workstation`:
+  `orc_status_panel.py`, `tests/test_orc_uart.py`, `docs/orc.md`.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Ganho do SAADC | 2 (±300 mV) | 4 (±150 mV) | ruído do ADC menor na entrada |
+| Média por amostra | 8 | 16 até 1500 Hz; 8 acima | reduzir ruído |
+| Leitura de cada fio | toda amostra | removida; DIAG envia 0 | perturbava as amostras |
+| Espera por etapa | 300 µs | 400 µs | conversão de ~200 µs |
+| Escala da amostra | 2/3 | 1/3 PCM16 por código | manter a escala por mV |
+
+- Painel: fios todos em 0 com amostras = "Não medido". Firmware antigo com os dois fios
+  exatamente em 0 mostraria o mesmo texto.
+- Protocolo, filtros, ganho digital e bibliotecas (NCS v3.3.0) inalterados. BLE pendente.
+- Teste 1 (A0, A3 e GND unidos) informado como aprovado pelo usuário.
+- Firmware não compilado, gravado nem testado; redução de ruído não medida.
+
+## 2026-12-02 — sEMG sem músculo após remover a polarização: leitura do log (Claude Opus 5.5)
+
+- Pedido: ruído quase zerou, mas a contração não aparece; e se o LED em A3 atrapalha.
+- Medido no `orc_diag.log` (22:57:17-22:59:20, 20-450 Hz): L 0..~105 e R 0..~100 códigos (fios
+  encostando em 0 V), 0 falhas de ADC, 0 saturação. Pico de L - R/ganho: cerca de 1 mV,
+  salvo 1,56 mV às 22:57:48 (ganho 70x). Notch desligado às 22:58:39: ~3,7 mV.
+  Até 22:57:07 (antes) os fios iam de 0 a >2000 códigos e saturavam.
+- A3: gate de MOSFET do LED e R30 de 1 MOhm para GND; A0: botão PLAY/PAUSE (esquemático).
+- Nenhum código, parâmetro ou biblioteca alterado; nada testado em hardware. Não há `.mat`
+  desse período, então contração e repouso não foram comparados.
+
+## 2026-12-02 — sEMG: polarização interna removida, referência no GND (Claude Opus 5.5)
+
+- Solicitação: tirar a polarização; o GND passa a ser só o do eletrodo (o usuário atribui a ela
+  a ausência de sinal; não confirmado).
+- `orc-test-mode`: `src/modules/semg_adc.c` (removida `semg_bias_inputs_at_half_vdd()`),
+  `app.overlay` (comentário), `docs/uart-test-mode.md`, `context_prompt.md`.
+  `ORC-workstation`: texto do aviso "≈ 0 V" em `orc_status_panel.py`, `docs/orc.md`.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| `CH[0].CONFIG.RESP/RESN` | VDD1_2 (0,9 V) | Bypass (sem resistor) | pedido do usuário |
+| Referência do eletrodo | nenhuma | GND da DK | define o nível da entrada |
+
+- Diferencial, ganho 2, média 8×, filtros (Q = 10), ganho 32× e protocolo inalterados.
+- Risco: o pino não é especificado abaixo de 0 V; a parte negativa pode ser distorcida.
+- `orc-firmware` (BLE) já não tem polarização. Bibliotecas inalteradas (NCS v3.3.0).
+- Não compilado, gravado nem testado em hardware.
+
+## 2026-12-02 — Terceiro eletrodo (referência) do sEMG
+
+- Pergunta: se o terceiro eletrodo pode ser usado. Resposta: sim, em 0,9 V e não no GND,
+  por causa da polarização interna (VDD/2) do `orc-test-mode`.
+- Sugestão: 1,8 V -- 1 kΩ -- REF09 -- 1 kΩ -- GND, 10 µF de REF09 a GND e 10 kΩ em série
+  com o eletrodo. Com GND, o sinal pode ficar perto de 0 V e os fios desbalancear (inferência).
+- Esclarece a resposta anterior, que dizia só "fora do GND".
+- Alterada só esta entrada; código, parâmetros e bibliotecas inalterados. Nada montado,
+  medido, compilado ou testado.
+
+## 2026-12-02 — Pinos indicados para os dois fios do sEMG, fora o LINE IN
+
+- Pedido: indicar o melhor par de pinos para o sEMG, sem usar o LINE IN.
+- Indicação: A4 (P0.25/AIN4, P2.5) e A5 (P0.26/AIN5, P2.6). Os dois têm o mesmo tipo de
+  carga (gate de LED RGB1 e 1 MΩ para GND) e nenhum botão; em A0/A3 só A3 tem essa carga.
+- Alternativa: A0/A1 (sem LED nem 1 MΩ), mas perde o Botão 5 (Zero IMU) e exige firmware.
+- Hoje o `orc-test-mode` lê A0/A3; usar A4/A5 exige mudar overlay e `semg_adc.c` (pendente,
+  também em `orc-firmware`). O ganho da simetria é hipótese, não medida.
+- Alterada só esta entrada; parâmetros e bibliotecas inalterados. Nada compilado ou testado.
+
+## 2026-12-02 — Confirmação do gate do DK confundida com telemetria (Claude Opus 5.5)
+
+- Pedido: "quando eu contraio não acontece nada".
+- Causa confirmada do timeout do gate: a resposta de `SEMG_GATE_WRITE` (0x10 | 0x80 = 0x90)
+  tem o mesmo código da telemetria; a workstation a tratava como pacote e a operação "falhava"
+  com o gate já aplicado no DK (`packet rejected (6 bytes)` a cada tentativa de 22:14:31).
+- `ORC-workstation`: `adapters/orc_uart.py` (telemetria e DIAG só com pedido 0),
+  `tests/test_orc_semg_gate.py`. Firmware inalterado; não é preciso gravar por isso.
+- Parâmetros e bibliotecas inalterados. `orc-firmware` e `Orc-gateway` não têm esse comando.
+- Hipótese para a tela parada: gate do DK ligado com limiar 3520 RMS; o pico nas janelas do
+  DIAG foi 1192..3374 (PCM16), logo o gate ficaria fechado. Valor enviado não está no log.
+- Observado: filtro 120-450 Hz aplicado às 22:14:29; sessão sem reconexão desde 22:02, então
+  o build de 22:14 (pente e Q = 10) aparentemente ainda não foi gravado.
+
+## 2026-12-02 — P0.31 e vizinhos: ligação ao codec
+
+- Pedido: saber se P0.31 e as portas próximas estão ligadas ao codec.
+- Fontes: devicetree `nrf5340_audio_dk` do NCS v3.3.0 e texto extraído do esquemático
+  PCA10121 1.0.0 (folhas não conferidas visualmente).
+- P0.31 (D2), P1.00 (D3) e P1.01 (D4) são dos LEDs mono; P0.25, P0.26 e P0.28 a P0.30,
+  dos LEDs RGB. Nenhum é do CS47L63, que usa P0.08 a P0.10 e P0.12 a P0.21.
+- Alterada só esta entrada; sem mudança de código, parâmetros ou outros projetos.
+  Nada compilado, gravado ou testado. Pendência: nenhuma.
+
+## 2026-12-02 — Correção: o "vazio" de 22:08 era com eletrodos na pele (Claude Opus 5.5)
+
+- Informado pelo usuário. Os 0,55 mV RMS medidos incluem contato, tônus muscular e captação do
+  corpo; não são o piso só da DK. Terceiro eletrodo no GND: não informado.
+- Sem alteração de código, parâmetros ou bibliotecas; nada testado.
+
+## 2026-12-02 — Notch do sEMG no DK: Q 30 -> 10 (Claude Opus 5.5)
+
+- Solicitação: usuário aprovou Q = 10; a rede medida (média ~59,7 Hz) passava pelo notch.
+- `orc-test-mode`: `src/modules/semg_filter.h`, `docs/uart-test-mode.md`; `ORC-workstation`:
+  `docs/orc.md`. `SEMG_FILTER_NOTCH_Q` 30 (2 Hz a -3 dB) -> 10 (6 Hz); centro 60 Hz igual.
+  Vale também para o LINE IN, que usa o mesmo filtro.
+- Verificado por cálculo: ganho em 59,7 Hz ~0,29 -> ~0,10. Notch do gráfico (Q = 30) inalterado.
+- Protocolo e bibliotecas inalterados; `orc-firmware` (BLE) pendente.
+- Não compilado, gravado nem testado em hardware; harmônicos continuam passando.
+
+## 2026-12-02 — sEMG em vazio: ruído medido e correção do pente de 50 Hz (Claude Opus 5.5)
+
+- Solicitação: analisar `sessao_orc_2000Hz_20261202_220814_645654.mat` ("vazio"), 5,4 s,
+  ganho 40× confirmado no `orc_diag.log`; build de 22:01 com o SAADC diferencial (a imagem
+  contém a mensagem nova; que foi a gravada é inferência).
+- Medido (PCM12): RMS 25,2 (0,63 código de 0,88 mV, ~0,55 mV), contra 6,7 códigos às 17:41
+  (condições podem diferir). Rede ~60 Hz: cerca de 50 % da potência. Componente síncrona
+  ao bloco de 20 ms: cerca de 31 %, linhas a cada 50 Hz (100..600 Hz).
+- Causa do pente: regressão da mudança anterior, `semg_read_wire()` nas amostras 0 e 1 de
+  cada bloco. O erro aparece só nas posições 1 a 8 do bloco.
+- Correção em `orc-test-mode/src/modules/semg_adc.c`: leitura dos dois fios após **toda**
+  amostra (antes: 1 de cada por bloco); perturbação constante em vez de periódica.
+  Custo: espera ativa ~100 -> ~150 µs/amostra (estimado).
+- Protocolo, bibliotecas e workstation inalterados. `orc-firmware` pendente.
+- Corrige as entradas anteriores: CPU estimada passa a ~23 % (1500 Hz) e ~38 % (2500 Hz).
+- Verificações: `git diff --check`. Não compilado, gravado nem testado em hardware.
+
+## 2026-12-02 — sEMG: SAADC diferencial com média e ganho padrão 30 dB (Claude Opus 5.5)
+
+- Solicitação: ruído de banda larga no sEMG; o usuário mandou pular o teste do jumper. A
+  causa (SAADC/polarização) segue **hipótese não confirmada**.
+- `orc-test-mode`: `semg_adc.c/.h`, `sensor_hub.c`, `orc_profile.h`, `docs/uart-test-mode.md`.
+- `ORC-workstation`: `domain/orc.py`, `presentation/orc_status_panel.py`,
+  `tests/test_orc_semg_dk_filter.py`, `docs/orc.md`.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Entrada | A0 e A3 single-ended | A0 − A3 diferencial | amostra simultânea |
+| Ganho do SAADC | 1/6 (0..3,6 V) | 2 (±300 mV) | ruído do ADC menor na entrada |
+| Resolução / média | 12 bits / 1 | 14 bits / 8 conversões | reduzir ruído |
+| TACQ | 20 µs | 10 µs (fios: 20 µs) | caber em 2500 Hz |
+| Espera por etapa | 200 µs | 300 µs | conversão de ~100 µs |
+| Leitura por fio (DIAG) | por amostra | por bloco de 20 ms | só diagnóstico |
+| Ganho digital padrão | 63× (36 dB) | 32× (30,1 dB) | pedido do usuário |
+
+- Filtros (20-450 Hz, notch 60 Hz), protocolo e escala por mV inalterados. O overlay mantém
+  os dois canais para a calibração do driver; depois só o canal 0 é usado.
+- Bibliotecas: HAL `nrf_saadc.h` do NCS v3.3.0, símbolos conferidos no código.
+- `orc-firmware` (BLE): sincronização pendente.
+- Limitações: |A0 − A3| ≥ 300 mV satura (o log já mostrou ~600 mV com mau contato); a
+  calibração de offset foi feita em single-ended (o passa-banda remove o resto).
+- Aviso "Diferença nula" do painel: pico < 16 × ganho -> pico < ganho (PCM16), pois o ruído menor o dispararia.
+- Não compilado, gravado nem testado em hardware.
+
+## 2026-12-02: análise do ruído do sEMG nas gravações (Claude Opus 5.5)
+
+**Objetivo.** Usuário relatou ruído. Só leitura: três `.mat` (15:24, 16:04, 17:41) e
+`orc_diag.log`; nenhum código, parâmetro ou biblioteca alterado.
+**Medido (Welch, 1024 pontos, `semg_raw` canal 1, PCM12).** 15:24: RMS 246,8, 18,9 % da
+potência em 57-63 Hz e picos em 120/180 Hz, com fios cortando em 0. 16:04 (polarização,
+30x): RMS 146,5. 17:41 (ganho de boot 63x, inferido): RMS 421,3. Nas duas últimas, 57-63 Hz
+tem 1,0 % e o espectro é plano em 20-450 Hz. Referido à entrada: 4,9 e 6,7 códigos RMS
+(cerca de 4,3 e 5,9 mV).
+**Hipótese não confirmada.** Ruído do SAADC/polarização, não da rede. Teste pendente: A0 e A3
+unidos por jumper, sem eletrodos. Se confirmar: SAADC diferencial com ganho e sobreamostragem.
+**Não executado.** Build, flash, teste com o DK.
+
+## 2026-12-02 — RTT com "SAADC preso" (análise, sem mudança de código)
+
+- Pedido: explicar as linhas `SAADC preso` / `SAADC liberado apos 1 aborto(s)`.
+- Achado: essas mensagens são do firmware anterior à leitura direta do SAADC. O fonte
+  atual do `orc-test-mode` e o `zephyr.elf` de 17:00 não as contêm (contêm
+  `SAADC sem resposta`). O log veio de um build antigo gravado na DK ou foi capturado antes.
+- Causa da conversão presa no build antigo: não confirmada (hipótese: o driver Zephyr
+  refaz modo e START a cada amostra e o SAMPLE se perde).
+- Nada alterado em código ou parâmetros; nada compilado, gravado ou testado na DK.
+- Pendente: gravar o build atual e conferir o RTT.
+- Divergência vista: `docs/orc.md` (e `uart-test-mode.md`, `analog-microphone.md` e
+  `context_prompt.md` do `orc-test-mode`) dão o RING do LINE IN como P14 pino 3. No
+  esquemático (folha 8) o RING é o **pino 4**; o pino 3 é do fone (OUTN). Ainda não
+  corrigido.
+
+## 2026-12-02 — Entradas analógicas livres nos headers e no codec
+
+- Pedido: quais headers com entrada analógica não têm nada ligado, de preferência indo ao codec.
+- Fontes: esquemático PCA10121 1.0.0 (folhas 3, 4, 7, 8), `nrf5340_audio_dk_nrf5340_shared.dtsi`
+  (NCS v3.3.0) e leitura do `orc-test-mode`.
+- SAADC: nenhum pino analógico de header está livre na placa. Sem uso no firmware:
+  A4/P0.25 (P2.5), A5/P0.26 (P2.6) e AREF/P0.28 (P4.8), todos com gate de LED RGB e 1 MΩ.
+- Codec CS47L63: livre e em header só o IN2R (P14 pino 4, GND no pino 6; também J7 RING e
+  TP69). IN1L (TP1/TP2) e IN1R (TP3/TP4) estão livres só em pontos de teste.
+  `cs47l63_reg_conf.h` habilita apenas IN2L.
+- Alterado só `docs/` (esta entrada e `docs/semg-front-end.md`). Nada compilado, gravado
+  ou testado; protocolo e gateway sem mudança. Usar o IN2R exigiria firmware (pendente).
+
+## 2026-12-02 — Mapa dos pinos A0, A1 e A3 no esquemático da DK
+
+- Pedido: mapear para onde vão os pinos "A01 e A03" no esquemático PCA10121 1.0.0.
+- Fonte: `PCA10121_Schematic_And_PCB.pdf` (esquemático de 16/02/2022), folhas 3, 7 e 8
+  renderizadas com `PySide6.QtPdf` da `.venv` (PySide6 >=6.8,<7, faixa declarada).
+- A0: P0.04/AIN0 (ball V2), P2 pino 1, botão SW3 PLAY/PAUSE para GND, TP12.
+- A1: P0.05/AIN1 (ball Y2), P2 pino 2, botão SW5 BTN5 para GND.
+- A3: P0.07/AIN3 (ball AD2), P2 pino 4, gate de Q3A (DMN26D0UDJ, LED vermelho de LD4 e
+  LD5), **R30 de 1 MΩ para GND**, TP9.
+- Inferência, não medida: com a polarização interna do `orc-test-mode`, R30 deve deixar
+  A3 abaixo de A0 em repouso.
+- Alterado só `docs/` (esta entrada e `docs/semg-front-end.md`). Nenhum código,
+  parâmetro, firmware, protocolo ou gateway mudou; nada compilado, gravado ou testado.
+- Pendente: medir A0 e A3 em repouso com multímetro.
+
+## 2026-12-02 — sEMG: sugestão de front-end (usuário sem amplificador)
+
+- Usuário informou não ter amplificador de instrumentação nem módulo sEMG.
+- Criado `docs/semg-front-end.md`: circuito sugerido com INA333 em 1,8 V, ganho ~101, entradas
+  acopladas em AC (~1,6 Hz) e polarizadas em 0,9 V. Corrige a menção anterior ao AD8226
+  (alimentação mínima de 2,2 V). Nenhum código alterado; circuito não montado nem testado.
+
+## 2026-12-02 — Rascunho mecânico do colar do ORC (FreeCAD)
+
+- Solicitação do usuário: colar funcional (rascunho) com formato anatômico,
+  "estetoscópio" na ponta e caixa na nuca; autorizado usar caixa estimada.
+- Arquivos novos em `hardware/colar_orc/`: `colar_orc.py` (modelo paramétrico),
+  `colar_orc.FCStd`, `Corpo.stl`, `TampaCaixa.stl`, `TampaMicrofone.stl`.
+- Referência: ELSA-Brasil, circunferência do pescoço média de 39,5 cm (homens)
+  e 34,0 cm (mulheres), adultos de 35 a 74 anos
+  (<https://pmc.ncbi.nlm.nih.gov/articles/PMC8452203/>; valores lidos no resumo
+  da busca).
+- Parâmetros (mm, novos): aro elíptico interno 125 × 115 (perímetro ~377),
+  seção 5 × 15; abertura entre 220° e 270°; campânula Ø32 × 13 com concha
+  Ø26 × 5 e porta Ø2; alojamento do microfone 14 × 10 × 5; caixa com interior
+  110 × 32 × 75 e paredes de 2; folga das tampas 0,3.
+- Estimativas não medidas: elipse, tamanho da caixa (nRF5340 Audio DK
+  PCA10121) e da plaquinha do microfone AMM-3738.
+- Ambiente: FreeCAD 1.1.4, MCP `freecad-mcp` 0.1.33 (instalado nesta sessão em
+  `~/.local/freecad-mcp-venv`, Python 3.14; configuração global do Claude).
+- Impacto entre projetos: nenhum em firmware, gateway ou código Python do app.
+- Verificações no FreeCAD: três peças válidas, um sólido cada; interferência
+  zero do corpo com as tampas e com o volume do pescoço; pontos amostrados no
+  caminho do fio estão vazios. Testes do app não executados (código inalterado).
+- Pendências: medir placa, bateria e microfone; imprimir e provar; avaliar
+  conforto, peso na nuca, flexão do aro, retenção das tampas (só encaixe),
+  acesso a USB e botões.
+
+## 2026-12-02 — Notch de 60 Hz com harmônicos no Dashboard
+
+- Pedido: "Faça um filtro notch para este ruido", com captura do Dashboard (sEMG
+  saturado em torno de ±2047, MDF 60 Hz, RMS 1034).
+- Arquivos: `application/orc_semg_filter.py` (`remove_mains`),
+  `presentation/orc_analysis_widgets.py` (`set_semg_display`),
+  `presentation/orc_analysis_screen.py` (caixa Notch 60 Hz),
+  `tests/test_orc_mains_dashboard.py`, `docs/orc.md`.
+- Parâmetros novos (antes o Dashboard não filtrava): passa-alta 20 Hz ordem 4, notches
+  de 2 Hz em k x 60 Hz abaixo de metade da taxa do sEMG, fase zero. SciPy 1.17.1.
+- Só visualização; dados, cartões, ML e exportação inalterados. Firmware sem mudança
+  (o notch do DK adicionado hoje cobre só 60 Hz e ainda não foi compilado).
+- Limitação: não recupera amostras saturadas. Não testado com a gravação do usuário
+  (buffer não salvo em disco) nem conferido visualmente.
+
+## 2026-12-02 — sEMG: eletrodos ligados direto nos pinos (orientação)
+
+- Informado pelo usuário: eletrodos ligados direto em A0 e A3, sem amplificador.
+- Conclusão: sem polarização, a meia onda negativa é cortada em 0 V; além disso um
+  código do SAADC vale cerca de 0,88 mV, da ordem do próprio sEMG. Os filtros e o ganho
+  digitais não resolvem isso. É preciso um front-end analógico (amplificador de
+  instrumentação com saída centrada em cerca de 0,9 V e limitada a 1,8 V).
+- Segurança: com eletrodos no corpo, usar o computador na bateria, sem nada ligado à rede.
+- Nenhum código alterado; circuito não montado nem verificado.
+
+## 2026-12-02 — Filtros sEMG no DK e ajuste de ganho que parecia não mudar
+
+- Pedido: "Ele ta saturando, tenho a impressão que não esta mudando o ganho conforme eu
+  adicione e coloque tambem o notche e o band pass no próprio dk".
+- Evidência (`orc_diag.log`, 13:55-14:00): `semg_wire_l=0..436`, `semg_wire_r=0..33`
+  códigos, `semg_diff_peak=32767` e 154-191 amostras saturadas por janela de ~378, sem
+  queda após os `apply_config` registrados. Os fios encostam em 0 V: a meia onda negativa
+  é perdida na entrada do ADC, o que **nenhum filtro digital recupera**. Isso indica falta
+  de polarização no circuito (não verificado no hardware).
+- Achados na workstation: recusa de `apply_config` tinha a mensagem apagada pela releitura;
+  editar o ganho sem clicar em Aplicar não era sinalizado; o painel de status mostrava
+  `100×` fixo. Os três foram corrigidos. Se o ganho chegou ao DK nos testes do usuário
+  **não pode ser confirmado** pelo log antigo (DIAG não traz o ganho); agora o log
+  registra `DK confirmed sensor config: sEMG gain xN`.
+- Arquivos: `domain/orc.py` (`OrcSemgDkFilter`), `adapters/orc_protocol.py`,
+  `adapters/orc_uart.py` (comandos 0x0D/0x0E), `application/orc_controller.py`,
+  `presentation/orc_semg_filter_panel.py` (`OrcSemgDkFilterPanel`),
+  `orc_sensor_config_panel.py`, `orc_status_panel.py`, `orc_screen.py`,
+  `tests/test_orc_semg_dk_filter.py`, `docs/orc.md`.
+- Parâmetros novos no DK (antes não havia filtro): passa-banda 20-450 Hz e notch
+  60 Hz Q=30, ligados no boot. Limiar de saturação do painel: fixo de 100× -> ganho
+  confirmado.
+- Outros projetos: `orc-test-mode` alterado em conjunto; `orc-firmware` (BLE) e gateway
+  sem mudança (pendente).
+- Não executado: build, flash, teste com o DK, conferência visual.
+
+## 2026-12-02 — Notch de 60 Hz no gráfico do sEMG
+
+- Pedido: "Faça um notch em 60 Hz".
+- Arquivos: `application/orc_semg_filter.py` (`filter_samples`; `bandpass_samples`
+  mantida), `presentation/orc_semg_filter_panel.py` (caixa Notch 60 Hz; a outra passa
+  a se chamar Ativar passa-banda), `tests/test_orc_semg_filter.py`, `docs/orc.md`.
+- Parâmetros novos: `NOTCH_HZ` = 60 Hz, `NOTCH_Q` = 30, `PRIME_REPEATS` = 10 (de 0,1 s).
+  Antes não havia notch. Desligado por padrão. Banda e ordem do passa-banda inalteradas.
+- Aplicado só na exibição; gravação `.mat`, firmware, protocolo e gateway sem mudança.
+- SciPy 1.17.1, NumPy 2.4.6.
+- Limitações: harmônicos passam; não corrige saturação; não testado com o DK.
+
+## 2026-12-02 — sEMG saturando e instável (diagnóstico)
+
+- Relato do usuário: "Ele ta saturando e fica instável". Pediu para não ver a tela.
+- Análise de código (`orc-test-mode/src/modules/semg_adc.c`): `(código − 2048) × 16`,
+  depois `(L − R) × 100` com limite int16. Em PCM12, 100 unidades por código; satura
+  com |L − R| de cerca de 20 códigos (18 mV).
+- **Não confirmado no hardware** se a saturação vem só do ganho ou também de fio nos
+  limites do ADC.
+- Arquivos: `adapters/orc_uart.py` (linha de log com `semg_wire_l`, `semg_wire_r` em
+  códigos, `semg_diff_peak` em PCM16, `semg_diff_saturated`), `tests/test_orc_uart.py`,
+  `docs/orc.md`. Intervalo do log (10 s), firmware, protocolo e ganho inalterados.
+- Pendente: reiniciar a workstation, transmitir com o ganho atual e com ganho 1, e ler
+  o log. Depois decidir sobre remoção de offset no firmware ou ajuste do circuito.
+
+## 2026-12-02 — Verificação do passa-banda do sEMG
+
+- Pedido: o filtro "não parece estar funcionando".
+- Medido offscreen com seno sintético a 1500 Hz (entrada 353,6 rms): 20–450 Hz zera
+  deslocamento e 0,5 Hz, deixa passar 60, 150 e 180 Hz sem atenuação e reduz 600 Hz
+  para 12,8; 100–450 Hz reduz 60 Hz para 28,1.
+- Defeito achado: `orc_diag.log` mostra a interface parada por 2,8 s às 13:36 durante
+  o primeiro `import scipy.signal` dentro do filtro (3,15 s medidos nesta máquina).
+- Arquivos: `application/orc_semg_filter.py` (`LibraryLoader`, `SCIPY_LOADER`),
+  `presentation/orc_semg_filter_panel.py`, `tests/test_orc_semg_filter.py`, `docs/orc.md`.
+- Comportamento (antes -> novo): importação na thread da interface -> em segundo plano,
+  gráfico bruto com aviso até terminar. Banda padrão 20–450 Hz e ordem 4 inalteradas.
+- Bibliotecas: SciPy 1.17.1, NumPy 2.4.6. Firmware e gateway sem mudança.
+- **Não confirmado:** o motivo de o usuário não ver efeito. Hipótese: sinal dominado
+  por 60 Hz. Falta uma gravação `.mat` do sEMG atual para analisar o espectro.
+- Não executado: teste com o DK e conferência visual (janela estava minimizada).
+
+## 2026-12-02 — sEMG travado: conversão do SAADC (mudança em `orc-test-mode`)
+
+- Evidência (RTT do usuário, firmware com diagnóstico): `alarmes=1108 leituras=724
+  concluidas=723` e, cerca de 5 s depois, `alarmes=8672` com as mesmas leituras. O TIMER0
+  segue disparando; uma conversão do SAADC não termina e `adc_read` espera para sempre.
+- **Causa de a conversão não terminar: não determinada.** A mudança contorna o travamento.
+- Em `orc-test-mode/src/modules/semg_adc.c` a espera passou a ter limite de 2000 us, com
+  aborto e registro no RTT. Workstation e protocolo sem mudança; `orc-firmware` pendente.
+- Não compilado, gravado nem testado.
+
+## 2026-12-02 — Passa-banda do sEMG e diagnóstico da captura que para
+
+- Pedido: o sEMG passa dados só no início da primeira transmissão após ligar o DK
+  e depois para; adicionar um passa-banda regulável na área sEMG.
+- Evidência: `orc_diag.log` (build do `orc-test-mode` de 02/12 13:05, entradas 0 e 3
+  no `zephyr.dts`) mostra o link sem perdas; a tela mostrava link, microfone e IMU
+  ativos e sEMG "sem amostras com stream ativo" (visto por captura de tela autorizada).
+- **Causa não determinada.** Hipótese por leitura: `adc_read` não retorna (o driver
+  SAADC do NCS v3.3.0 espera com `K_FOREVER`), pois um novo Play rearmaria o TIMER0.
+  Nenhuma correção do travamento foi aplicada; só diagnóstico.
+- Arquivos: `application/orc_semg_filter.py` e `presentation/orc_semg_filter_panel.py`
+  (novos); `presentation/orc_screen.py` (painel e filtro no gráfico);
+  `presentation/orc_status_panel.py` (mensagem distingue timer não iniciado de
+  captura parada); `adapters/orc_uart.py` (estado do sEMG no log);
+  `tests/test_orc_semg_filter.py` (novo), `tests/test_orc_uart.py`; `docs/orc.md`.
+  Em `orc-test-mode`: `src/modules/semg_adc.c`.
+- Parâmetros (antes: não existiam): filtro desligado; corte inferior 20 Hz;
+  superior 450 Hz; ordem 4 (faixa usual de sEMG de superfície; só visualização).
+  Log de captura parada no firmware: intervalo mínimo 5000 ms.
+- Bibliotecas: NumPy 2.4.6 e SciPy 1.17.1 verificadas na `.venv` (vêm via pyclarity;
+  importadas só ao ativar o filtro). PySide6 >=6.8,<7 (faixa declarada).
+- Impacto: protocolo, gravação, firmware BLE e gateway inalterados.
+
+**Complemento (evidência do usuário).** RTT enviado pelo usuário (build anterior ao diagnóstico): START ECO aos 15,85 s; primeira
+  janela de TX com `blocos 12610 B -> 4156 B`, ou seja 10000 B de microfone mais 2610 B =
+  58 blocos sEMG de 45 B (cerca de 1,2 s, além do primeiro pacote); janelas seguintes com
+  10000 B (sEMG ausente) e nenhuma linha periódica da thread `sEMG_SAADC`. A captura para
+  no DK; microfone, IMU e UART seguem normais.
+
+**Verificações em 02/12 (Windows):** testes novos falharam antes da implementação;
+`compileall -q src tests` código 0; `unittest discover -s tests -v` offscreen, 320 testes
+sem falhas; `git diff --check` código 0 na workstation e em `orc-test-mode`.
+**Não executado:** build, flash, teste físico e conferência visual do painel novo.
+**Pendente:** gravar o firmware de teste e obter a linha de captura parada.
+
+## 2026-12-02 — Correção dos pinos do sEMG (AIN0/AIN3)
+
+- Solicitação do usuário: corrigir os pinos do sEMG após a revisão do mesmo dia.
+- Causa: o overlay usava a numeração antiga das entradas. No NCS v3.3.0
+  `NRF_SAADC_AINn` vale n, e no nRF5340 AIN0 = P0.04 e AIN3 = P0.07
+  (`boards/nordic/nrf5340dk/nrf5340_cpuapp_common.dtsi`; driver
+  `adc_nrfx_saadc.c` e tabela de entradas do nrfx).
+- Parâmetros (`app.overlay`, nó `&adc`, sem unidade):
+  `channel@0 zephyr,input-positive`: `NRF_SAADC_AIN1` (P0.05) -> `NRF_SAADC_AIN0` (P0.04);
+  `channel@1 zephyr,input-positive`: `NRF_SAADC_AIN5` (P0.26) -> `NRF_SAADC_AIN3` (P0.07).
+  Ganho 1/6, referência 0,6 V, 12 bits e taxas inalterados.
+- Arquivos aqui: `presentation/orc_screen.py` (dois rótulos de pino) e `docs/orc.md`.
+- Impacto entre projetos: `app.overlay`, textos e documentação corrigidos em
+  `orc-firmware` e `orc-test-mode`; gateway sem mudança. Protocolo inalterado.
+  PySide6 >=6.8,<7 (faixa declarada); sem dependências novas.
+- Verificações: ver o fim desta entrada.
+- Não executado: build, flash e teste físico. Os `zephyr.dts` em `build/` são
+  anteriores à mudança. Pendente na bancada: recompilar, conferir entradas 0 e 3
+  no `zephyr.dts` e verificar no painel os fios L (`A0`) e R (`A3`).
+- Observado e não alterado: o canal 2 do sEMG segue sempre zero (o firmware envia
+  L−R no canal 1); P0.04 também é o Botão 3 (`sw2`, não usado pelo firmware).
+
+**Resultados em 02/12 (Windows):** `compileall -q src tests` código 0;
+`unittest discover -s tests -v` offscreen, 309 testes sem falhas;
+`git diff --check` código 0 na workstation e em `orc-test-mode`. Em
+`orc-firmware` ele aponta espaços no fim de linha em `resumo_agente.md`, que já
+está com CRLF na worktree (o HEAD usa LF); o restante passa.
+
+## 2026-12-02 — Revisão dos pinos do sEMG (sem mudança de código)
+
+- Pedido: conferir se as portas do sEMG estão corretas.
+- Achado: `app.overlay` de `orc-firmware` e `orc-test-mode` usa `NRF_SAADC_AIN1` e
+  `NRF_SAADC_AIN5`. No nRF5340 (NCS v3.3.0: `nrf5340dk/nrf5340_cpuapp_common.dtsi`
+  e tabela de entradas do nrfx) isso é **P0.05** (Botão 5 / Zero IMU, `A1`) e
+  **P0.26** (`A5`, LED RGB1 azul), não P0.04/P0.07. Para `A0`/P0.04 e `A3`/P0.07 os
+  valores seriam `NRF_SAADC_AIN0` e `NRF_SAADC_AIN3`. Os `zephyr.dts` gerados em
+  05/11 (`orc-firmware`) e 01/12 (`orc-test-mode`) confirmam entradas 1 e 5.
+- Observado também: P0.04 é o Botão 3 (`sw2`, não configurado por `orc_controls.c`);
+  `semg_adc.c` envia só a diferença L−R no canal 1 e zero no canal 2.
+- Textos incorretos enquanto o overlay não mudar: comentários e logs do firmware,
+  `docs/orc.md`, `presentation/orc_screen.py`, `presentation/orc_status_panel.py`
+  e `domain/orc.py`.
+- Nenhum código, parâmetro ou biblioteca alterado; nada compilado, gravado ou
+  testado. Pendente: decidir a correção e confirmar na bancada.
+
+## 2026-12-02 — IMU não reconhecida (investigação, sem mudança de código)
+
+- Pedido: após a correção da UART, a IMU deixou de ser reconhecida.
+- Evidência: `orc_diag.log` de 02/12 mostra UART sem erros (`dk_rx_errors=0`,
+  `corrupt=0`); o log não grava as flags da IMU. `zephyr.dts` de 01/12 22:08: uart0
+  IRQ 8 prioridade 0; i2c1 IRQ 9 prioridade 1, 100 kHz (a mudança da uart0 não altera o i2c1).
+  `.config`: `BMI270=y`, `TRIGGER_NONE=y`.
+- Por leitura: o driver BMI270 (NCS v3.3.0) inicializa uma vez no boot; se falhar,
+  `sensor_hub_init()` não tenta de novo até o próximo reset.
+- Causa não determinada. Pendente: texto da linha "IMU BMI270" do painel de status,
+  CHIP_ID no RTT e teste com religamento completo da alimentação.
+- Nenhum código, parâmetro ou biblioteca alterado; nada compilado, gravado ou testado.
+
+## 2026-12-01: DIAG v2 da UART e bytes enviados pelo PC
+
+**Objetivo.** Instrumentar o link para descobrir onde se perdem os bytes PC → DK
+(ver a investigação logo abaixo): overrun da UARTE no DK ou perda antes do nRF.
+
+| Arquivo | Alteração |
+|---|---|
+| `adapters/orc_protocol.py` | `decode_orc_diag` aceita v1 (72 B) e v2 (96 B); `DIAG_V2_LINK`, `DIAG_V2_SIZE` |
+| `domain/orc.py` | `OrcDiag` ganha `rx_overrun`, `rx_line_other`, `rx_crc_errors`, `rx_format_errors`, `rx_ring_overflow`, `rx_bytes` (`None` em v1); orçamento do link usa DIAG de 96 B |
+| `adapters/orc_uart.py` | `tx_bytes` (bytes de pedidos escritos desde a conexão); linha `UART link` com `pc_tx_bytes` e, em v2, os contadores do DK |
+| `scripts/orc_uart_probe.py` | Aceita DIAG v2 e mostra os contadores de RX do DK |
+| `tests/test_orc_uart.py` | 5 testes novos (v1 sem divisão, v2, rejeições, linha do log, contagem de bytes) |
+| `docs/orc.md` | Tabela dos campos e como interpretá-los |
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| DIAG aceito | só v1, 72 B | v1 72 B ou v2 96 B | firmware novo sem perder compatibilidade |
+| DIAG no orçamento do link | 4 × (13 + 72) B/s | 4 × (13 + 96) B/s | +96 B/s; estimativa continua conservadora |
+
+**Impacto entre projetos.** Firmware `C:\orc-test-mode` alterado na mesma data
+(`uart_link.c/.h`, DIAG v2). Firmware BLE e gateway não afetados.
+
+**Verificações.** `compileall`, testes offscreen e `git diff --check` (resultados
+na entrega). Nada em hardware; o firmware não foi compilado.
+
+## 2026-12-01: investigação da instabilidade do modo UART (sem mudança de código)
+
+**Objetivo.** O usuário relatou que o modo teste UART trava e volta sozinho, e
+que ao dar Play a workstation "trava"; no BLE isso não acontece. Pergunta: o
+erro pode vir do DK?
+
+**Evidência (`%LOCALAPPDATA%\ORC-workstation\orc_diag.log`, sessão 21:57–21:59).**
+
+- DK → PC sem perda: `corrupt=0` em todas as linhas, `dk_tx_dropped=0`, e
+  `frames_ok` acompanha `dk_tx_frames` com diferença constante (148–149 quadros
+  enviados antes da conexão).
+- PC → DK com perda: `dk_rx_errors` cresce junto com `responses_missed`
+  (37 e 35 no fim). Parado, ~15–20 % dos quadros do host se perdem; durante o
+  stream (21:57:31–41) o DK aceitou só 4 quadros do host em 10 s.
+- O DK parou a telemetria ~8 s após o Play (21:57:33): a taxa cai para ~340 B/s
+  (só DIAG) com `dk_tx_dropped=0`, ou seja, o DK deixou de produzir pacotes, não
+  de enviá-los. Compatível com o watchdog do firmware
+  (`CONFIG_ORC_UART_LINK_WATCHDOG_MS` = 3000 ms sem quadro válido do host → STOP).
+  A workstation não reage a esse STOP: parece travada.
+
+**Conclusão.** O defeito está no sentido PC → DK (recepção do DK ou VCOM do
+J-Link antes dele), não na workstation nem no envio do DK. No BLE não ocorre
+porque a camada de enlace retransmite e não existe esse watchdog.
+
+**Hipóteses ainda não separadas.** (a) Overrun da UARTE: no modo por interrupção
+o driver do NCS 3.3.0 recebe 1 byte por DMA e rearma o RX na ISR; a ISR do I2S
+(mesma prioridade 1) roda o FIR de 385 taps e o ECO de 321 taps a cada 1,33 ms.
+(b) Perda no MCU de interface J-Link/USB. A razão ~1 erro por quadro perdido
+sugere (b) ou um firmware gravado anterior à revisão de 27/11 (que passou a
+contar erros de linha); o build em `C:\orc-test-mode\build` é de 07/11.
+
+**Arquivos alterados.** Só este registro. Nenhum código, parâmetro ou
+biblioteca alterado. Verificações: leitura do log, do código e do DTS/.config
+compilados. Nada executado em hardware, nenhum teste rodado.
+
+**Pendências.** Confirmar no log RTT a mensagem `sem quadros do host
+(watchdog); STOP`; confirmar qual build está gravado; separar no DIAG erros de
+linha (overrun) de erros de CRC; decidir a correção (watchdog, PING mais
+frequente, re-START ao ver DIAG parado, RX assíncrono da UARTE). Registro
+espelhado em `C:\orc-test-mode\docs\ai-log.md`.
+
 ## 2026-12-01: START UART com resposta perdida e qualidade do link no log
 
 **Objetivo.** O usuário reproduziu o "travamento" com o DK (modo UART, COM7).
@@ -759,3 +1391,262 @@ declarada).
 
 **Limitações.** Não conferido com hardware, nem no modo UART com o texto mais
 longo do link. `git diff --check` não cobre arquivos não rastreados.
+
+## 2026-12-02: ganho padrão do sEMG em 36 dB e análise do RTT
+
+**Objetivo.** Pedido do usuário: notch de 60 Hz no DK (P0.04/P0.07), ganho de
+36 dB, ajustáveis pela workstation. O notch e o ajuste pelo painel já existiam
+(entradas anteriores desta data); mudou o ganho padrão.
+
+**Arquivos.** `domain/orc.py`, `presentation/orc_status_panel.py`,
+`presentation/orc_screen.py`, `tests/test_orc_semg_dk_filter.py`, `docs/orc.md`.
+No firmware `C:/orc-test-mode`: `semg_adc.c/.h`, `sensor_hub.c`,
+`orc_profile.h`, `docs/uart-test-mode.md`.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Ganho digital de (L − R), padrão no DK e na workstation | 100× (+40,0 dB) | 63× (+36,0 dB) | Pedido do usuário |
+
+Faixa (1 a 1000×), protocolo e bibliotecas: sem mudança. Em PCM12, a saturação
+passa de cerca de 20 para cerca de 32 códigos de diferença (18 para 29 mV).
+
+**Erro cometido e corrigido.** A primeira edição de `orc_screen.py` usou
+`OrcSensorConfig` sem importar (`NameError` sempre que o DK ainda não confirmou a
+configuração). A primeira suíte mostrou 3 falhas e 21 erros em 346 testes. Quem
+abriu o app entre essa edição e a correção precisa reiniciá-lo.
+
+**Verificações (Windows).** `unittest discover` offscreen: 346 testes OK.
+`compileall`: 0. `git diff --check`: 0 (não cobre arquivos não rastreados).
+
+**RTT enviado pelo usuário (DK gravado por ele).** Confirma filtros no DK ligados
+(20–450 Hz e notch) e ganho aplicado pela workstation (63× e depois 40×, que é
++32 dB). Há conversões do SAADC presas, recuperadas por aborto: nas janelas de
+5 s mostradas, 14 e 4 falhas contra 239 e 248 blocos entregues. Cada falha
+descarta um bloco de 20 ms. Causa não confirmada e não corrigida; ver o
+`docs/ai-log.md` do `orc-test-mode`.
+
+**Limitações.** O agente não compilou nem gravou firmware. A qualidade do sEMG com
+o notch não foi avaliada. `C:/orc-firmware` (BLE) continua com 100× fixo e sem
+filtros no DK.
+
+## 2026-12-02: polarização interna do sEMG (firmware de teste)
+
+**Objetivo.** sEMG direto no DK por A0/A3. **Alteração** em `C:/orc-test-mode`:
+resistor interno VDD/2 e aquisição 10 → 20 µs; eletrodo de referência deixa de ir
+ao GND. Parâmetros e motivos no `docs/ai-log.md` daquele projeto. Na workstation só
+mudaram este registro e `docs/semg-front-end.md`. Sem mudança de código,
+protocolo ou bibliotecas. `C:/orc-firmware` pendente. Verificado apenas com
+`git diff --check`; sem build, flash ou teste de hardware.
+
+## 2026-12-02: leitura direta do SAADC (firmware de teste)
+
+**Objetivo.** Eliminar as conversões presas e os picos falsos do sEMG. Alteração só em
+`C:/orc-test-mode/src/modules/semg_adc.c`; parâmetros, evidências e limites no
+`docs/ai-log.md` daquele projeto. Nesta workstation só mudaram este registro e
+`docs/orc.md`. Sem mudança de código, protocolo ou bibliotecas. Verificado apenas com
+`git diff --check`; sem build, flash ou teste de hardware.
+
+## 2026-12-02: análise espectral de uma gravação de sEMG
+
+**Objetivo.** Calcular o espectro do ruído em
+`sessao_orc_2000Hz_20261202_160451_857197.mat` (arquivo do usuário, fora do
+repositório) e avaliar qual filtro o removeria. Só análise; nenhum código,
+parâmetro, protocolo ou firmware mudou. Bibliotecas usadas: NumPy 2.4.6 e SciPy 1.17.1.
+
+**Dados.** sEMG 1 a 1500 Hz, PCM12, 4,38 s; 30 amostras ausentes (um bloco de
+20 ms em ~4,04 s). Canal 2 e microfone zerados. O arquivo não registra o ganho.
+
+**Método.** Welch (1024 pontos, 50 % de sobreposição) em `semg_raw`; filtros
+Butterworth de ordem 4 em fase zero e notches Q=30 no maior trecho contínuo
+(4,04 s), descartando os primeiros 0,5 s.
+
+**Resultado.** RMS 146,6 contagens, pico 585, curtose 3,07, estacionário
+(135 a 154 RMS em janelas de 0,5 s). Espectro contínuo de 20 a 450 Hz, sem pico
+tonal acima de 5x a mediana local; o formato e a autocorrelação são compatíveis
+com ruído branco passado pelo passa-banda 20-450 Hz e notch de 60 Hz (inferido,
+não registrado no arquivo). RMS residual com filtro adicional: 20-250 Hz 105,4;
+20-150 Hz 79,6; 50-150 Hz 70,2; notches 60-480 Hz 125,8. Nenhum filtro linear
+zera o ruído sem remover a banda do sEMG.
+
+**Limitações e pendências.** Condição da gravação (repouso, eletrodos, ganho) não
+informada; sem trecho de contração, a relação sinal-ruído não foi medida. Teste
+sugerido: gravar com A0 e A3 em curto, com ganho anotado.
+
+## 2026-12-02: gate RMS do sEMG (gráfico e DK)
+
+**Objetivo.** A pedido do usuário, implementar o gate proposto na análise espectral, no
+gráfico e no firmware de teste.
+
+**Alterado.** `application/orc_semg_filter.py` (`rms_gate`), `domain/orc.py`
+(`OrcSemgDkGate`), `adapters/orc_protocol.py` e `orc_uart.py` (comandos 0x0F/0x10),
+`application/orc_controller.py` (leitura na conexão, `read_semg_gate`,
+`apply_semg_gate`), `presentation/orc_semg_filter_panel.py` e `orc_screen.py`;
+novo `tests/test_orc_semg_gate.py`. No `orc-test-mode`: `semg_filter.c/.h`,
+`semg_adc.c/.h`, `uart_link.c/.h` e docs.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Gate no gráfico | não havia | desligado, 220 contagens exibidas | pouco acima do RMS de 100 ms da gravação (máx. 180 em PCM12) |
+| Gate no DK | não havia | desligado, 3520 PCM16 RMS | equivale a 220 em PCM12 |
+| Janela / retenção | não havia | 100 ms / 100 ms | mesma janela da análise; evitar abre-fecha |
+
+**Impactos.** Protocolo UART ganhou dois comandos, compatível com firmware antigo
+(aparece como indisponível). `C:/orc-firmware` (BLE) e `C:/Orc-gateway` não mudaram.
+Sem bibliotecas novas (NumPy 2.4.6 e SciPy 1.17.1 já presentes).
+
+**Limitações.** O limiar vem de uma única gravação de 4,38 s, de condição e ganho não
+informados, e depende do ganho. Firmware não compilado, gravado nem testado.
+
+## 2026-12-02: LINE IN como segundo sEMG (firmware de teste)
+
+**Objetivo.** A pedido do usuário, usar o LINE IN no lugar do microfone com o mesmo
+esquema de A0/A3. Detalhes e parâmetros no `docs/ai-log.md` do `orc-test-mode` e em
+`docs/orc.md`. Na workstation mudaram só os textos de dois painéis e a documentação;
+o protocolo e as bibliotecas não mudaram. Os nomes na tela e no `.mat` continuam
+"microfone". `C:/orc-firmware` não mudou. Firmware não compilado nem testado.
+
+## 2026-12-02: conferência do travamento do SAADC
+
+Só análise do `orc_diag.log`; sem mudança de código. Números e limites no `docs/ai-log.md` do `orc-test-mode`.
+
+## 2026-12-03: sEMG no LINE IN e microfone PDM no nRF5340
+
+**Objetivo.** A pedido do usuário: microfone PDM externo, um único sEMG no jack LINE IN
+(esquerdo − direito), PGA de +25 dB, ajustes na interface e IMU igual. PDM2 (P15) e LINE IN
+dividem o IN2 do codec; o microfone passou para o PDM0 do nRF5340 (D9/D10).
+
+**Alterado (`orc-test-mode`).** Novo `semg_line.c`; `board_audio.c/.h`, `cs47l63_reg_conf.h`,
+`sensor_hub.c`, `orc_profile.c/.h`, `semg_filter.c/.h`, `semg_adc.h`, `orc_controls.c`,
+`board_audio_bandpass_presets.h`, `Kconfig.uart_link`, `CMakeLists.txt`, `prj.conf`,
+`app.overlay` (comentário). `CONFIG_ORC_LINE_IN_SEMG` tem novo significado;
+`CONFIG_ORC_PDM_MIC` (P15) foi removida. O `semg_adc.c` fica fora do build com a opção em `y`.
+**Workstation.** `domain/orc.py` (`line_pga_db`, `line_full_scale_mv`), `orc_protocol.py`,
+painéis de sensores, status e filtro, dicionário de hardware, dois arquivos de teste e docs.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Entrada do sEMG | SAADC A0 − A3 | LINE IN, TIP − RING | pedido |
+| PGA | +20 dB (microfone) | +25 dB (sEMG) | pedido |
+| Ganho digital do sEMG | 32× | 1× | o PGA já amplifica; cerca de 823 PCM16/mV contra 582 |
+| Microfone | P15, 2,048 MHz | PDM0, 1,536 MHz | conflito do IN2 |
+| Ganho digital do microfone | até +31 dB | até +20 dB | limite do PDM0 |
+| Espera pelo bloco sEMG | 4 ms | 10 ms | bloco termina depois do microfone |
+
+**Protocolo.** Mesmo formato: o byte do PGA na CONFIG e no DIAG agora é o do LINE IN (sEMG);
+`wire_*` e `semg_adc_errors` ficam em 0. Firmware anterior com ganho de microfone acima de
++20 dB é recusado pela workstation. `C:/orc-firmware` (BLE) e `C:/Orc-gateway` não mudaram.
+
+**Bibliotecas.** NCS v3.3.0 local; passa a usar `nrfx_pdm` (`CONFIG_NRFX_PDM`). Nenhuma nova
+na workstation.
+
+**Verificações.** Workstation: `compileall` e 359 testes offscreen, OK. Firmware: revisão
+estática e `git diff --check`; simulação em Python do reamostrador (erro até 0,5 % em 450 Hz)
+e do FIR a 24 kHz (rejeição de 90 dB acima de 2,5 kHz). **Não** compilado, gravado nem
+testado em hardware.
+
+**Pendências.** Compilar, gravar, conferir RTT, borda do PDM, carga das ISRs e pilha de
+`sEMG_LINE`. Limitações elétricas em `docs/pdm-microphone.md` do `orc-test-mode`.
+
+## 2026-12-03: pinos do microfone PDM para P1.09/P1.14
+
+**Objetivo.** P1.12 e P1.13 estão inacessíveis na bancada do usuário.
+
+| Sinal | Antes | Depois |
+|---|---|---|
+| PDM CLK (1,536 MHz, 1,8 V) | P1.13 (P4 pino 2) | P1.09 (P3 pino 1) |
+| PDM DATA | P1.12 (P4 pino 3) | P1.14 (P3 pino 6) |
+
+**Alterado.** `orc-test-mode`: `board_audio.c`, `app.overlay` (P1.09 fora do `gpio_fwd`), `prj.conf` e
+`Kconfig.uart_link` (textos), `context_prompt.md` e docs. Workstation: textos dos painéis de status,
+sensores e dicionário de hardware, e `docs/orc.md`. Protocolo, ganhos e filtros iguais. `orc-firmware`
+(BLE) e `Orc-gateway` não mudaram. Sem bibliotecas novas (NCS v3.3.0).
+
+**Verificações.** Esquemático PCA10121 1.0.0, folha 3 (P1.14 só no D5; P1.09 no D0 e na UART2 do MCU de
+interface), `git diff --check` e testes offscreen da workstation. Firmware **não** compilado, gravado nem
+testado em hardware.
+
+**Pendências e limitações.** Conferir no `zephyr.dts` o `gpio_fwd` após o build; INT1 do BMI270 deve
+ficar desconectado; efeito do clock na VCOM1 não verificado.
+
+## 2026-12-03: dado do microfone PDM de P1.14 para P1.01 (Claude Sonnet 5.5)
+
+**Objetivo.** O usuário ligou o dado no P1.14 e não houve sinal; no P4 só consegue usar os pinos
+do IMU (P1.02/P1.03). Pino escolhido pelo usuário: P1.01.
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| `PDM_DIN_PIN` (entrada, 1,8 V) | P1.14 (D5, P3 pino 6) | P1.01 (D4, P3 pino 5) | pedido |
+| `PDM_CLK_PIN` (1,536 MHz) | P1.09 (P3 pino 1) | igual | |
+
+**Alterado.** `orc-test-mode`: `board_audio.c` (pino, comentário, log), `Kconfig.uart_link`,
+`prj.conf` e `app.overlay` (textos), `docs/pdm-microphone.md`, `docs/contexto-tecnico.md`,
+`docs/uart-test-mode.md`, `docs/analog-microphone.md`, `context_prompt.md`. `ORC-workstation`:
+textos de `orc_screen.py`, `orc_sensor_config_panel.py`, `orc_status_panel.py` e `docs/orc.md`.
+Protocolo, ganhos, filtros e taxas iguais. `orc-firmware` (BLE) e `Orc-gateway` não mudaram.
+NCS v3.3.0 e driver `nrfx_pdm`, sem biblioteca nova.
+
+**Evidências.** PCA10121 1.0.0, folha 3 (P1.01 = D4 e LED3) e folha 7 (LED3 só no gate do Q7A,
+DMN26D0UDJ, com R38 1 MΩ para GND). A `build/` do `orc-test-mode` em disco (`.config` de
+2026-12-03 09:13) tem `CONFIG_ORC_LINE_IN_SEMG` e `CONFIG_NRFX_PDM` desligados: um firmware
+gravado dessa pasta não gera clock PDM. Não se sabe qual imagem está na DK.
+
+**Verificações.** `git diff --check` nos dois repositórios; workstation: `compileall` e testes
+offscreen, 357 de 359 passaram; 2 falhas por tempo esgotado em `test_orc_audio_process.py`
+(repetindo só esse arquivo: 1 falha em 21). Firmware **não** compilado, gravado nem testado.
+
+**Limitações e pendências.** A causa da falta de sinal no P1.14 não foi confirmada. Compilar do
+zero (pristine), gravar e conferir no RTT `CLK P1.09 ... DATA P1.01`; efeito do LED3 no dado e
+do clock na VCOM1 não verificados.
+
+## 2026-12-03: análise do ruído em repouso e cópia sem rede (Claude Sonnet 5.5)
+
+**Objetivo.** Analisar o espectro de `sessao_orc_2000Hz_20261203_143112_869098.mat` (5,74 s, repouso)
+e retirar o ruído.
+
+**Resultado.** `semg_raw` canal 1 (1500 Hz): 215,3 contagens RMS, dominado por harmônicos da rede:
+180 Hz 201, 300 Hz 67, 420 Hz 34, 120 Hz 13, 60 Hz 6 contagens RMS (fundamental ajustada
+59,974 Hz). `mic_pcm8` é zero em 99,9 % das amostras (valores −1, 0 e 1). Canal 2 do sEMG é zero.
+
+**Feito.** Criada, fora do repositório, a cópia `..._sem_rede.mat` na mesma pasta; original intacto.
+Mudam só `semg_ch1`, `semg_raw` e `data_aligned`. Processo: `remove_mains` (passa-altas de 20 Hz,
+ordem 4, e notches de 2 Hz de largura a cada 60 Hz até 750 Hz, fase zero), com 2 s de extensão de
+harmônicos ajustados por mínimos quadrados em cada ponta (só no script temporário, não na
+aplicação). SciPy da `.venv`, sem biblioteca nova. Nenhum código, firmware ou protocolo alterado.
+
+**Verificações.** Sem 0,5 s em cada ponta: `semg_raw` 215,3 → 5,2 contagens RMS (−32,3 dB);
+`semg_ch1` (reamostrado a 2000 Hz) 203,8 → 10,0 (−26,2 dB). A cópia abre com `load_mat_dataset`.
+Testes automatizados não executados (sem mudança de código).
+
+**Limitações e pendências.** Os notches também retiram sEMG em ±1 Hz de cada harmônico; o ganho do
+sEMG na captura não foi convertido para mV. A origem física da captação não foi medida. Filtro
+em tempo real na DK dos harmônicos de 120 a 540 Hz: não implementado. Microfone: confirmar com
+som alto.
+
+## 2026-12-03: notches de 60 a 540 Hz no sEMG da DK (Claude Sonnet 5.5)
+
+**Objetivo.** Retirar na DK o ruído de rede medido em repouso (180, 300 e 420 Hz dominantes).
+
+| Parâmetro | Antes | Depois | Motivo |
+|---|---|---|---|
+| Notches do sEMG | 1 (60 Hz) | 9 (60, 120 … 540 Hz) | pedido |
+| Largura a −3 dB | 6 Hz (`SEMG_FILTER_NOTCH_Q` 10) | 6 Hz em todos (`SEMG_FILTER_NOTCH_WIDTH_HZ`) | rede entre ~59,7 e 60 Hz |
+| `SEMG_FILTER_MAX_STAGES` | 5 | 13 | 4 do passa-banda + 9 |
+| `SEMG_ADC_STACK_SIZE` (modo SAADC) | 2048 B | 2560 B | estrutura do filtro fica na pilha |
+
+**Alterado.** `orc-test-mode`: `semg_filter.c/.h`, `semg_line.c` e `semg_adc.c` (log, pilha),
+`docs/uart-test-mode.md`, `context_prompt.md`. `ORC-workstation`: textos de
+`orc_semg_filter_panel.py` e `docs/orc.md`. Mesma flag e payload de `SEMG_FILTER` (protocolo igual);
+a flag agora liga os nove notches, ligada no boot. Notches em 0,49 da taxa ou acima são omitidos.
+NCS v3.3.0, `CONFIG_FPU=y`, sem biblioteca nova. `orc-firmware` (BLE): sincronização pendente.
+`Orc-gateway` não mudou.
+
+**Verificações.** Simulação em Python (float32) sobre `semg_raw` da sessão de repouso de
+2026-12-03 (1500 Hz, sem os primeiros 0,5 s): 215,2 → 9,3 contagens RMS, p99 25. Larguras de 2 e
+3 Hz deixavam 23,9 e 16,6. Com 6 Hz, ruído branco perde 12 % da potência entre 20 e 450 Hz.
+Rede a 59,7 Hz seria atenuada só 10, 5 e 2 dB em 180, 300 e 420 Hz.
+Workstation: `compileall` e testes offscreen `test_orc_semg*` (44), `test_orc_mains*` (4) e
+`test_orc_uart.py` (35), OK; suíte completa não repetida. `git diff --check` nos dois repositórios.
+Firmware **não** compilado, gravado nem testado.
+
+**Limitações e pendências.** Compilar, gravar e validar na placa; carga da thread `sEMG_LINE` não
+medida; o limiar do gate precisa ser reajustado. Os notches alteram o sinal transmitido e gravado.
